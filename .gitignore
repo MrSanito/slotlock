@@ -1,0 +1,20 @@
+# Rust / Cargo
+/daemon/target/
+/ui/src-tauri/target/
+**/*.rs.bk
+
+# Node / Tauri UI
+/ui/node_modules/
+/ui/dist/
+/ui/.vite/
+
+# Installer outputs
+/installer/Output/
+*.exe
+*.msi
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+*.log
