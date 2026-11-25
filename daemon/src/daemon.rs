@@ -1,0 +1,1141 @@
+use crate::config::{
+    config_path, load_or_init, normalize_exe_name, save_atomic, Config,
+};
+use crate::engine::{
+    decide_with_overrides, plan_sweep_with_preferences, AppRef, Decision, LiveState, Reason,
+    SlotStickyTracker,
+};
+use crate::log::{self, unix_seconds_now};
+use crate::pipe::{
+    ActiveSlotStatus, DaemonStatePayload, PipeCommand, PipeRequest, PipeResponse,
+};
+use crate::session::{save_session, PendingConfigChange, SessionState};
+use crate::stats::{self, StatEvent};
+use crate::tray::{ProfileEntry, TrayAction, TrayBridge, TraySnapshot, VisualMode};
+use crate::win;
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+const SPLASH_DELAY_MS: u64 = 1000;
+const BRAVE_EXTENSION_MERGE_WAIT_MS: u64 = 1500;
+const EXTENSION_ACTIVE_TTL: Duration = Duration::from_secs(60);
+
+pub enum WorkerEvent {
+    WinEvent { hwnd: isize },
+    Tray(TrayAction),
+    Pipe(PipeCommand),
+}
+
+#[derive(Debug, Clone)]
+enum TaskKind {
+    RecheckSplash {
+        hwnd: isize,
+    },
+    EnforceBraveAfterMerge {
+        hwnd: isize,
+    },
+    CheckGrace {
+        hwnd: isize,
+        app_name: String,
+        retries_left: u8,
+    },
+    StaggeredSweep {
+        hwnd: isize,
+        app_name: String,
+        reason: Reason,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ScheduledTask {
+    due: Instant,
+    kind: TaskKind,
+}
+
+pub struct DaemonRuntime {
+    data_dir: PathBuf,
+    config: Config,
+    config_mtime: Option<SystemTime>,
+    session: SessionState,
+    pending_config: Option<PendingConfigChange>,
+    sticky: SlotStickyTracker,
+    start_instant: Instant,
+    last_extension_seen: Option<Instant>,
+    tray: Arc<TrayBridge>,
+    scheduled: Vec<ScheduledTask>,
+    in_flight_close: HashSet<isize>,
+    pending_splash: HashSet<isize>,
+    waited_brave_hwnds: HashSet<isize>,
+    session_temp_free_apps: Vec<String>,
+}
+
+impl DaemonRuntime {
+    pub fn new(
+        data_dir: PathBuf,
+        config: Config,
+        session: SessionState,
+        tray: Arc<TrayBridge>,
+    ) -> Self {
+        let config_mtime = fs::metadata(config_path(&data_dir))
+            .ok()
+            .and_then(|m| m.modified().ok());
+        Self {
+            data_dir,
+            config,
+            config_mtime,
+            session,
+            pending_config: None,
+            sticky: SlotStickyTracker::default_grace(),
+            start_instant: Instant::now(),
+            last_extension_seen: None,
+            tray,
+            scheduled: Vec::new(),
+            in_flight_close: HashSet::new(),
+            pending_splash: HashSet::new(),
+            waited_brave_hwnds: HashSet::new(),
+            session_temp_free_apps: Vec::new(),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.start_instant.elapsed().as_millis() as u64
+    }
+
+    fn extension_connected_recently(&self, now: Instant) -> bool {
+        self.last_extension_seen
+            .map(|t| now.saturating_duration_since(t) <= EXTENSION_ACTIVE_TTL)
+            .unwrap_or(false)
+    }
+
+    pub fn build_snapshot(&self) -> TraySnapshot {
+        let now_unix = unix_seconds_now();
+        let countdown_remaining_secs = self.session.countdown_remaining_secs(now_unix);
+        let pending_config_remaining_secs = self
+            .pending_config
+            .as_ref()
+            .map(|p| p.apply_at.saturating_sub(now_unix));
+
+        let visual_mode = if countdown_remaining_secs.is_some()
+            || pending_config_remaining_secs.is_some()
+        {
+            VisualMode::Countdown
+        } else if self.session.is_enforcing() {
+            VisualMode::Active
+        } else {
+            VisualMode::Idle
+        };
+
+        let active_profile = self.config.active_profile();
+        TraySnapshot {
+            visual_mode,
+            active_profile_id: self.config.session.active_profile.clone(),
+            active_profile_name: active_profile
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| self.config.session.active_profile.clone()),
+            profiles: self
+                .config
+                .profiles
+                .iter()
+                .map(|p| ProfileEntry {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                })
+                .collect(),
+            countdown_remaining_secs,
+            pending_config_remaining_secs,
+            cooldown_minutes: self.config.session.cooldown_minutes,
+            dry_run: self.config.enforcement.dry_run,
+            autostart: win::is_autostart_enabled(),
+            toggle_hotkey: self.config.hotkeys.toggle_session.clone(),
+            next_profile_hotkey: self.config.hotkeys.next_profile.clone(),
+            data_dir: self.data_dir.clone(),
+        }
+    }
+
+    fn refresh_tray(&self) {
+        self.tray.update_snapshot(self.build_snapshot());
+    }
+
+    pub fn run(mut self, rx: Receiver<WorkerEvent>) {
+        self.refresh_tray();
+        if self.session.is_enforcing() {
+            log::info("session_resumed", None, &format!("profile={}", self.config.session.active_profile));
+            self.run_sweep(false);
+        }
+
+        loop {
+            let next_event = if let Some(earliest) = self.earliest_due() {
+                let now = Instant::now();
+                if earliest <= now {
+                    self.process_due_tasks(now);
+                    continue;
+                }
+                match rx.recv_timeout(earliest.saturating_duration_since(now)) {
+                    Ok(ev) => Some(ev),
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.process_due_tasks(Instant::now());
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match rx.recv() {
+                    Ok(ev) => Some(ev),
+                    Err(_) => break,
+                }
+            };
+
+            let Some(ev) = next_event else {
+                continue;
+            };
+            if !self.handle_event(ev) {
+                break;
+            }
+            self.process_due_tasks(Instant::now());
+        }
+    }
+
+    fn earliest_due(&self) -> Option<Instant> {
+        self.scheduled.iter().map(|t| t.due).min()
+    }
+
+    fn schedule_task(&mut self, delay_ms: u64, kind: TaskKind) {
+        self.scheduled.push(ScheduledTask {
+            due: Instant::now() + Duration::from_millis(delay_ms),
+            kind,
+        });
+    }
+
+    fn handle_event(&mut self, ev: WorkerEvent) -> bool {
+        match ev {
+            WorkerEvent::WinEvent { hwnd } => {
+                self.handle_win_event(hwnd, false);
+                true
+            }
+            WorkerEvent::Tray(action) => self.handle_tray_action(action),
+            WorkerEvent::Pipe(cmd) => {
+                self.handle_pipe_command(cmd);
+                true
+            }
+        }
+    }
+
+    fn handle_tray_action(&mut self, action: TrayAction) -> bool {
+        match action {
+            TrayAction::ToggleSession => {
+                if self.session.is_enforcing() {
+                    self.request_end_session();
+                } else if self.config.session.prompt_picker_on_start && self.tray.open_picker() {
+                    // Picker UI launched; user will confirm windows and send StartSession over pipe.
+                } else {
+                    self.start_session();
+                }
+            }
+            TrayAction::QuickStartSession => self.start_session(),
+            TrayAction::RequestEndSession => self.request_end_session(),
+            TrayAction::ForceEndSession => self.force_end_session(),
+            TrayAction::CancelCountdown => {
+                let _ = self.cancel_countdown();
+            }
+            TrayAction::SwitchProfile(id) => {
+                let _ = self.switch_profile(&id);
+            }
+            TrayAction::ToggleDryRun => {
+                let mut next = self.config.clone();
+                next.enforcement.dry_run = !next.enforcement.dry_run;
+                let _ = self.apply_or_queue_config(next);
+            }
+            TrayAction::ToggleAutostart => {
+                let target = !win::is_autostart_enabled();
+                let _ = self.set_autostart(target);
+            }
+            TrayAction::ReloadConfig => self.reload_config_if_modified(),
+            TrayAction::CountdownTick => self.handle_countdown_tick(),
+            TrayAction::Quit => {
+                log::info("daemon_quit", None, "tray quit");
+                return false;
+            }
+        }
+        true
+    }
+
+    fn handle_pipe_command(&mut self, cmd: PipeCommand) {
+        match cmd {
+            PipeCommand::Request { req, reply } => {
+                let resp = self.dispatch_pipe_request(req);
+                let _ = reply.send(resp);
+            }
+        }
+    }
+
+    fn dispatch_pipe_request(&mut self, req: PipeRequest) -> PipeResponse {
+        match req {
+            PipeRequest::Hello { client } => {
+                if client.as_deref() == Some("extension") {
+                    self.last_extension_seen = Some(Instant::now());
+                }
+                PipeResponse::State {
+                    state: self.build_state_payload(),
+                }
+            }
+            PipeRequest::GetState => PipeResponse::State {
+                state: self.build_state_payload(),
+            },
+            PipeRequest::Event { event, count } => {
+                self.last_extension_seen = Some(Instant::now());
+                log::info(
+                    "extension_event",
+                    Some("brave.exe"),
+                    &format!("kind={} count={}", event, count.unwrap_or(1)),
+                );
+                PipeResponse::Ack { ok: true }
+            }
+            PipeRequest::GetConfig => PipeResponse::Config {
+                config: self.config.clone(),
+            },
+            PipeRequest::SetConfig { config } => match self.apply_or_queue_config(config) {
+                Ok((cooldown_started, message)) => PipeResponse::Result {
+                    ok: true,
+                    cooldown_started: Some(cooldown_started),
+                    message,
+                },
+                Err(e) => PipeResponse::Error { message: e },
+            },
+            PipeRequest::ListRunningApps => PipeResponse::RunningApps {
+                apps: win::list_running_apps(),
+            },
+            PipeRequest::ListOpenWindows => PipeResponse::OpenWindows {
+                windows: win::list_open_windows(),
+            },
+            PipeRequest::GetStats => {
+                let summary = stats::summarize(&self.data_dir, self.session.started_at());
+                PipeResponse::Stats { summary }
+            }
+            PipeRequest::ToggleSession => {
+                if self.session.is_enforcing() {
+                    self.request_end_session();
+                } else {
+                    self.start_session();
+                }
+                PipeResponse::State {
+                    state: self.build_state_payload(),
+                }
+            }
+            PipeRequest::StartSession {
+                profile_id,
+                keep_hwnds,
+                allow_apps_once,
+            } => {
+                self.start_session_with_preferences(profile_id, keep_hwnds, allow_apps_once);
+                PipeResponse::State {
+                    state: self.build_state_payload(),
+                }
+            }
+            PipeRequest::EndSession => {
+                self.request_end_session();
+                PipeResponse::State {
+                    state: self.build_state_payload(),
+                }
+            }
+            PipeRequest::ForceEndSession => {
+                self.force_end_session();
+                PipeResponse::State {
+                    state: self.build_state_payload(),
+                }
+            }
+            PipeRequest::CancelCountdown => match self.cancel_countdown() {
+                Ok(msg) => PipeResponse::Result {
+                    ok: true,
+                    cooldown_started: Some(false),
+                    message: msg,
+                },
+                Err(e) => PipeResponse::Error { message: e },
+            },
+            PipeRequest::SwitchProfile { profile_id } => match self.switch_profile(&profile_id) {
+                Ok(msg) => PipeResponse::Result {
+                    ok: true,
+                    cooldown_started: Some(false),
+                    message: msg,
+                },
+                Err(e) => PipeResponse::Error { message: e },
+            },
+            PipeRequest::SetAutostart { enabled } => match self.set_autostart(enabled) {
+                Ok(()) => PipeResponse::Result {
+                    ok: true,
+                    cooldown_started: Some(false),
+                    message: format!("Autostart {}", if enabled { "enabled" } else { "disabled" }),
+                },
+                Err(e) => PipeResponse::Error { message: e },
+            },
+        }
+    }
+
+    fn build_state_payload(&mut self) -> DaemonStatePayload {
+        let now_unix = unix_seconds_now();
+        let profile = self.config.active_profile().cloned();
+        let max_tabs = profile
+            .as_ref()
+            .and_then(|p| p.slots.iter().filter_map(|s| s.max_tabs).max());
+        let max_windows = profile
+            .as_ref()
+            .and_then(|p| {
+                p.slots
+                    .iter()
+                    .find(|s| s.apps.iter().any(|a| normalize_exe_name(a) == "brave.exe"))
+                    .map(|s| s.max_windows)
+            });
+
+        let windows = win::enumerate_windows();
+        let live = LiveState::from_windows(&windows);
+
+        let active_slots = profile
+            .as_ref()
+            .map(|p| {
+                p.slots
+                    .iter()
+                    .map(|slot| {
+                        let mut occupied_by = None;
+                        let mut open_windows = 0usize;
+                        for app in &slot.apps {
+                            let norm = normalize_exe_name(app);
+                            let cnt = live.count_other_windows(&norm, None);
+                            if cnt > 0 {
+                                occupied_by = Some(
+                                    live.display_names
+                                        .get(&norm)
+                                        .cloned()
+                                        .unwrap_or_else(|| app.clone()),
+                                );
+                                open_windows = cnt;
+                                break;
+                            }
+                        }
+                        ActiveSlotStatus {
+                            slot_name: slot.name.clone(),
+                            allowed_apps: slot.apps.clone(),
+                            max_windows: slot.max_windows,
+                            max_tabs: slot.max_tabs,
+                            occupied_by,
+                            open_windows,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mode = match self.session {
+            SessionState::Idle => "idle",
+            SessionState::Active { .. } => "active",
+            SessionState::EndingCountdown { .. } => "ending_countdown",
+        }
+        .to_string();
+
+        DaemonStatePayload {
+            session_active: self.session.is_enforcing(),
+            mode,
+            profile_id: self.config.session.active_profile.clone(),
+            profile_name: profile
+                .map(|p| p.name)
+                .unwrap_or_else(|| self.config.session.active_profile.clone()),
+            max_tabs,
+            max_windows,
+            cooldown_minutes: self.config.session.cooldown_minutes,
+            countdown_remaining_secs: self.session.countdown_remaining_secs(now_unix),
+            pending_config_remaining_secs: self
+                .pending_config
+                .as_ref()
+                .map(|p| p.apply_at.saturating_sub(now_unix)),
+            dry_run: self.config.enforcement.dry_run,
+            autostart: win::is_autostart_enabled(),
+            active_slots,
+        }
+    }
+
+    fn start_session(&mut self) {
+        self.start_session_with_preferences(None, Vec::new(), Vec::new());
+    }
+
+    fn start_session_with_preferences(
+        &mut self,
+        requested_profile: Option<String>,
+        keep_hwnds: Vec<isize>,
+        allow_apps_once: Vec<String>,
+    ) {
+        if self.session.is_enforcing() {
+            return;
+        }
+        if let Some(pid_req) = requested_profile {
+            if self.config.profiles.iter().any(|p| p.id == pid_req) {
+                self.config.session.active_profile = pid_req;
+                let _ = save_atomic(&self.data_dir, &self.config);
+                self.config_mtime = fs::metadata(config_path(&self.data_dir))
+                    .ok()
+                    .and_then(|m| m.modified().ok());
+            }
+        }
+        self.session_temp_free_apps = allow_apps_once;
+
+        let now = unix_seconds_now();
+        let pid = self.config.session.active_profile.clone();
+        self.session = SessionState::Active {
+            started_at: now,
+            profile_id: pid.clone(),
+        };
+        self.sticky.clear();
+        save_session(&self.data_dir, &self.session, now);
+        stats::append_event(
+            &self.data_dir,
+            &StatEvent::SessionStart {
+                ts: now,
+                profile_id: pid.clone(),
+            },
+        );
+        log::info("session_start", None, &format!("profile={}", pid));
+
+        if let Some(profile) = self.config.active_profile() {
+            let slots_desc: Vec<String> = profile.slots.iter().map(|s| s.name.clone()).collect();
+            if self.config.enforcement.toast {
+                self.tray.notify(
+                    format!("Focus session on ({})", profile.name),
+                    format!("Slots: {}", slots_desc.join(", ")),
+                    false,
+                );
+            }
+        }
+        self.refresh_tray();
+        self.run_sweep_with_preferences(true, &keep_hwnds);
+    }
+
+    fn request_end_session(&mut self) {
+        let SessionState::Active {
+            started_at,
+            profile_id,
+        } = self.session.clone()
+        else {
+            return;
+        };
+
+        let now = unix_seconds_now();
+        let cooldown = self.config.session.cooldown_minutes;
+        if cooldown == 0 {
+            self.finish_session(profile_id, true, now);
+            return;
+        }
+
+        let ends_at = now + (cooldown as u64) * 60;
+        self.session = SessionState::EndingCountdown {
+            started_at,
+            profile_id: profile_id.clone(),
+            ends_at,
+        };
+        save_session(&self.data_dir, &self.session, now);
+        stats::append_event(
+            &self.data_dir,
+            &StatEvent::EarlyExitStarted {
+                ts: now,
+                profile_id: profile_id.clone(),
+                cooldown_minutes: cooldown,
+            },
+        );
+        log::info(
+            "early_exit_countdown",
+            None,
+            &format!("profile={} cooldown_min={}", profile_id, cooldown),
+        );
+        self.tray.notify(
+            "End session cooldown started",
+            format!("Session ends in {} minute(s). Cancel anytime from tray.", cooldown),
+            false,
+        );
+        self.refresh_tray();
+    }
+
+    fn force_end_session(&mut self) {
+        let profile_id = match &self.session {
+            SessionState::Idle => return,
+            SessionState::Active { profile_id, .. }
+            | SessionState::EndingCountdown { profile_id, .. } => profile_id.clone(),
+        };
+        self.finish_session(profile_id, true, unix_seconds_now());
+    }
+
+    fn finish_session(&mut self, profile_id: String, early_exit: bool, now: u64) {
+        self.session = SessionState::Idle;
+        self.pending_config = None;
+        self.sticky.clear();
+        self.scheduled.clear();
+        self.in_flight_close.clear();
+        self.session_temp_free_apps.clear();
+        save_session(&self.data_dir, &self.session, now);
+        stats::append_event(
+            &self.data_dir,
+            &StatEvent::SessionEnd {
+                ts: now,
+                profile_id: profile_id.clone(),
+                early_exit,
+            },
+        );
+        log::info(
+            "session_end",
+            None,
+            &format!("profile={} early_exit={}", profile_id, early_exit),
+        );
+        self.tray.notify("Focus session ended", "All slot limits are paused.", false);
+        self.refresh_tray();
+    }
+
+    fn cancel_countdown(&mut self) -> Result<String, String> {
+        let now = unix_seconds_now();
+        let mut cancelled = false;
+
+        if let SessionState::EndingCountdown {
+            started_at,
+            profile_id,
+            ..
+        } = self.session.clone()
+        {
+            self.session = SessionState::Active {
+                started_at,
+                profile_id: profile_id.clone(),
+            };
+            save_session(&self.data_dir, &self.session, now);
+            stats::append_event(
+                &self.data_dir,
+                &StatEvent::EarlyExitCancelled {
+                    ts: now,
+                    profile_id,
+                },
+            );
+            log::info("early_exit_cancelled", None, "restored active session");
+            cancelled = true;
+        }
+
+        if self.pending_config.take().is_some() {
+            log::info("pending_config_cancelled", None, "cancelled");
+            cancelled = true;
+        }
+
+        self.refresh_tray();
+        if cancelled {
+            self.tray.notify("Countdown cancelled", "Focus session remains active.", false);
+            Ok("Countdown cancelled".to_string())
+        } else {
+            Err("No active countdown to cancel".to_string())
+        }
+    }
+
+    fn switch_profile(&mut self, profile_id: &str) -> Result<String, String> {
+        let Some(target) = self.config.profiles.iter().find(|p| p.id == profile_id) else {
+            return Err(format!("unknown profile '{}'", profile_id));
+        };
+        let target_name = target.name.clone();
+        self.config.session.active_profile = profile_id.to_string();
+        let _ = save_atomic(&self.data_dir, &self.config);
+        self.config_mtime = fs::metadata(config_path(&self.data_dir))
+            .ok()
+            .and_then(|m| m.modified().ok());
+
+        let now = unix_seconds_now();
+        match &mut self.session {
+            SessionState::Idle => {}
+            SessionState::Active { profile_id: p, .. }
+            | SessionState::EndingCountdown { profile_id: p, .. } => {
+                *p = profile_id.to_string();
+                save_session(&self.data_dir, &self.session, now);
+            }
+        }
+        self.sticky.clear();
+        log::info("profile_switched", None, &format!("profile={}", profile_id));
+
+        if self.config.enforcement.toast {
+            self.tray.notify(
+                format!("Profile: {}", target_name),
+                if self.session.is_enforcing() {
+                    "Rules updated for active session."
+                } else {
+                    "Selected for next focus session."
+                },
+                false,
+            );
+        }
+        self.refresh_tray();
+        if self.session.is_enforcing() {
+            self.run_sweep(true);
+        }
+        Ok(format!("Switched to profile {}", target_name))
+    }
+
+    fn apply_or_queue_config(&mut self, next: Config) -> Result<(bool, String), String> {
+        next.validate()?;
+
+        if self.session.is_enforcing() && self.config.session.cooldown_minutes > 0 {
+            let cooldown = self.config.session.cooldown_minutes;
+            let apply_at = unix_seconds_now() + (cooldown as u64) * 60;
+            self.pending_config = Some(PendingConfigChange {
+                config: next,
+                apply_at,
+            });
+            log::info(
+                "config_change_queued",
+                None,
+                &format!("cooldown_min={}", cooldown),
+            );
+            self.tray.notify(
+                "Config change queued",
+                format!("New rules apply in {} minute(s). Cancel anytime from tray.", cooldown),
+                false,
+            );
+            self.refresh_tray();
+            return Ok((
+                true,
+                format!("Queued rule change for {} minute cooldown", cooldown),
+            ));
+        }
+
+        self.commit_config(next)?;
+        Ok((false, "Configuration saved and applied".to_string()))
+    }
+
+    fn commit_config(&mut self, next: Config) -> Result<(), String> {
+        let hotkeys_changed = self.config.hotkeys != next.hotkeys;
+        save_atomic(&self.data_dir, &next)?;
+        self.config = next;
+        self.config_mtime = fs::metadata(config_path(&self.data_dir))
+            .ok()
+            .and_then(|m| m.modified().ok());
+        self.sticky.clear();
+
+        if hotkeys_changed {
+            self.tray.reload_hotkeys();
+        }
+        self.refresh_tray();
+        if self.session.is_enforcing() {
+            self.run_sweep(true);
+        }
+        Ok(())
+    }
+
+    fn reload_config_if_modified(&mut self) {
+        let path = config_path(&self.data_dir);
+        let Ok(meta) = fs::metadata(&path) else {
+            return;
+        };
+        let Ok(mtime) = meta.modified() else {
+            return;
+        };
+        if self.config_mtime == Some(mtime) {
+            return;
+        }
+        self.config_mtime = Some(mtime);
+        match load_or_init(&self.data_dir) {
+            Ok((loaded, _)) => {
+                if loaded != self.config {
+                    match self.apply_or_queue_config(loaded) {
+                        Ok((_, msg)) => log::info("config_reloaded", None, &msg),
+                        Err(e) => {
+                            log::warn("config_reload_invalid", None, &e);
+                            self.tray.notify("Invalid SlotLock config", e, true);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                log::warn("config_reload_error", None, &e);
+                self.tray.notify("Failed to reload config.json", e, true);
+            }
+        }
+    }
+
+    fn set_autostart(&mut self, enabled: bool) -> Result<(), String> {
+        win::set_autostart(enabled)?;
+        self.config.session.autostart = enabled;
+        let _ = save_atomic(&self.data_dir, &self.config);
+        log::info("autostart_toggled", None, &format!("enabled={}", enabled));
+        self.refresh_tray();
+        Ok(())
+    }
+
+    fn handle_countdown_tick(&mut self) {
+        let now = unix_seconds_now();
+        let mut changed = false;
+
+        if let SessionState::EndingCountdown {
+            profile_id,
+            ends_at,
+            ..
+        } = self.session.clone()
+        {
+            if now >= ends_at {
+                self.finish_session(profile_id, true, now);
+                return;
+            }
+            changed = true;
+        }
+
+        if let Some(pending) = self.pending_config.clone() {
+            if now >= pending.apply_at {
+                self.pending_config = None;
+                if let Err(e) = self.commit_config(pending.config) {
+                    log::error("pending_config_apply_failed", None, &e);
+                } else {
+                    self.tray.notify("Config updated", "Queued rule changes are now active.", false);
+                }
+                return;
+            }
+            changed = true;
+        }
+
+        if changed {
+            self.refresh_tray();
+        }
+    }
+
+    fn run_sweep(&mut self, stagger: bool) {
+        self.run_sweep_with_preferences(stagger, &[]);
+    }
+
+    fn run_sweep_with_preferences(&mut self, stagger: bool, preferred_hwnds: &[isize]) {
+        let mut windows = win::enumerate_windows();
+        // Reverse EnumWindows z-order (front-to-back) so oldest/bottom windows are evaluated first
+        // when cleaning up pre-existing windows (Build Plan §3).
+        windows.reverse();
+
+        if let Some(profile) = self.config.active_profile() {
+            let live = LiveState::from_windows(&windows);
+            self.sticky.sync_live(profile, &live, self.now_ms());
+        }
+
+        let actions = plan_sweep_with_preferences(
+            &self.config,
+            self.session.is_enforcing(),
+            &windows,
+            preferred_hwnds,
+            &self.session_temp_free_apps,
+        );
+        for (idx, action) in actions.into_iter().enumerate() {
+            if stagger && idx > 0 {
+                self.schedule_task(
+                    (idx as u64) * 350,
+                    TaskKind::StaggeredSweep {
+                        hwnd: action.hwnd,
+                        app_name: action.app_name,
+                        reason: action.reason,
+                    },
+                );
+            } else {
+                self.enforce_denial(action.hwnd, &action.app_name, &action.reason);
+            }
+        }
+    }
+
+    fn handle_win_event(&mut self, hwnd_raw: isize, from_splash_retry: bool) {
+        if !self.session.is_enforcing() {
+            return;
+        }
+        let hwnd = win::hwnd_from_isize(hwnd_raw);
+        let (is_real, empty_title) = win::inspect_window_flags(hwnd);
+        if !is_real {
+            if empty_title && !from_splash_retry && self.pending_splash.insert(hwnd_raw) {
+                self.schedule_task(SPLASH_DELAY_MS, TaskKind::RecheckSplash { hwnd: hwnd_raw });
+            }
+            return;
+        }
+
+        let Some((exe_name, exe_path)) = win::resolve_window_exe(hwnd) else {
+            return;
+        };
+
+        let windows = win::enumerate_windows();
+        let live = LiveState::from_windows(&windows);
+        let now_ms = self.now_ms();
+        if let Some(profile) = self.config.active_profile() {
+            self.sticky.sync_live(profile, &live, now_ms);
+        }
+
+        let app = AppRef {
+            name: exe_name.clone(),
+            path: Some(exe_path),
+        };
+        match decide_with_overrides(
+            &self.config,
+            true,
+            &live,
+            Some(&self.sticky),
+            now_ms,
+            &app,
+            Some(hwnd_raw),
+            &self.session_temp_free_apps,
+        ) {
+            Decision::Allow => {
+                if let Some(profile) = self.config.active_profile() {
+                    self.sticky.sync_live(profile, &live, now_ms);
+                }
+            }
+            Decision::Deny(reason) => {
+                if self.in_flight_close.contains(&hwnd_raw) {
+                    return;
+                }
+                // Wait 1.5s if Brave extension is connected so it can merge tabs before daemon closes extra window.
+                if normalize_exe_name(&exe_name) == "brave.exe"
+                    && matches!(reason, Reason::WindowLimit { .. })
+                    && self.extension_connected_recently(Instant::now())
+                    && self.waited_brave_hwnds.insert(hwnd_raw)
+                {
+                    self.schedule_task(
+                        BRAVE_EXTENSION_MERGE_WAIT_MS,
+                        TaskKind::EnforceBraveAfterMerge { hwnd: hwnd_raw },
+                    );
+                    return;
+                }
+
+                self.enforce_denial(hwnd_raw, &exe_name, &reason);
+            }
+        }
+    }
+
+    fn enforce_denial(&mut self, hwnd_raw: isize, app_name: &str, reason: &Reason) {
+        if is_always_allowed(&self.config, app_name) {
+            return;
+        }
+        let profile_name = self
+            .config
+            .active_profile()
+            .map(|p| p.name.as_str())
+            .unwrap_or("Focus");
+        let desc = reason.describe(app_name, profile_name);
+        let now = unix_seconds_now();
+
+        stats::append_event(
+            &self.data_dir,
+            &StatEvent::Block {
+                ts: now,
+                app: app_name.to_string(),
+                reason: reason.code().to_string(),
+            },
+        );
+
+        if self.config.enforcement.dry_run {
+            log::info("decision_dry_run", Some(app_name), &format!("reason={}", reason.code()));
+            if self.config.enforcement.toast {
+                self.tray.notify(format!("Dry-run: {}", app_name), desc, false);
+            }
+            return;
+        }
+
+        if !win::is_window_alive(hwnd_raw) {
+            return;
+        }
+
+        // When hard_kill is enabled and the entire app is rejected (NotInProfile / SlotTaken),
+        // terminate all processes of that exe immediately so background helpers/tray don't keep eating RAM.
+        if self.config.enforcement.hard_kill
+            && !matches!(reason, Reason::WindowLimit { .. })
+            && !is_protected_from_kill(&self.config, &self.session_temp_free_apps, app_name)
+        {
+            let killed = win::kill_processes_by_exe(app_name);
+            if killed > 0 {
+                log::info(
+                    "process_killed",
+                    Some(app_name),
+                    &format!("reason={} count={}", reason.code(), killed),
+                );
+                if self.config.enforcement.toast {
+                    self.tray.notify(format!("Killed {}", app_name), desc, true);
+                }
+                return;
+            }
+        }
+
+        self.in_flight_close.insert(hwnd_raw);
+        match win::send_wm_close(hwnd_raw) {
+            Ok(()) => {
+                log::info("window_closed", Some(app_name), &format!("reason={}", reason.code()));
+                if self.config.enforcement.toast {
+                    self.tray.notify(format!("Closed {}", app_name), desc, true);
+                }
+                self.schedule_task(
+                    self.config.enforcement.grace_ms.max(250),
+                    TaskKind::CheckGrace {
+                        hwnd: hwnd_raw,
+                        app_name: app_name.to_string(),
+                        retries_left: 1,
+                    },
+                );
+            }
+            Err(e) => {
+                self.in_flight_close.remove(&hwnd_raw);
+                log::warn("close_failed", Some(app_name), &e);
+            }
+        }
+    }
+
+    fn process_due_tasks(&mut self, now: Instant) {
+        let mut remaining = Vec::with_capacity(self.scheduled.len());
+        let mut ready = Vec::new();
+        for task in self.scheduled.drain(..) {
+            if task.due <= now {
+                ready.push(task);
+            } else {
+                remaining.push(task);
+            }
+        }
+        self.scheduled = remaining;
+
+        for task in ready {
+            match task.kind {
+                TaskKind::RecheckSplash { hwnd } => {
+                    self.pending_splash.remove(&hwnd);
+                    self.handle_win_event(hwnd, true);
+                }
+                TaskKind::EnforceBraveAfterMerge { hwnd } => {
+                    self.waited_brave_hwnds.remove(&hwnd);
+                    if win::is_window_alive(hwnd) {
+                        self.handle_win_event(hwnd, true);
+                    }
+                }
+                TaskKind::StaggeredSweep {
+                    hwnd,
+                    app_name,
+                    reason,
+                } => {
+                    if self.session.is_enforcing() && win::is_window_alive(hwnd) {
+                        self.enforce_denial(hwnd, &app_name, &reason);
+                    }
+                }
+                TaskKind::CheckGrace {
+                    hwnd,
+                    app_name,
+                    retries_left,
+                } => {
+                    if !win::is_window_alive(hwnd) {
+                        self.in_flight_close.remove(&hwnd);
+                        continue;
+                    }
+                    if retries_left > 0 {
+                        // Retry WM_CLOSE once (PRD §10: unsaved-work prompts stay open)
+                        let _ = win::send_wm_close(hwnd);
+                        log::info("close_retry", Some(&app_name), "sent second WM_CLOSE");
+                        self.schedule_task(
+                            self.config.enforcement.grace_ms.max(250),
+                            TaskKind::CheckGrace {
+                                hwnd,
+                                app_name,
+                                retries_left: 0,
+                            },
+                        );
+                    } else if self.config.enforcement.hard_kill
+                        && !is_always_allowed(&self.config, &app_name)
+                    {
+                        if terminate_if_single_window_pid(hwnd) {
+                            log::warn("hard_kill", Some(&app_name), "terminated unresponsive process");
+                        } else {
+                            log::warn(
+                                "hard_kill_skipped",
+                                Some(&app_name),
+                                "process hosts multiple windows or denied access",
+                            );
+                        }
+                        self.in_flight_close.remove(&hwnd);
+                    } else {
+                        log::info(
+                            "close_ignored",
+                            Some(&app_name),
+                            "window remained open after grace",
+                        );
+                        if self.config.enforcement.toast {
+                            self.tray.notify(
+                                format!("{} still open", app_name),
+                                "Close was ignored (save prompt or elevated window).",
+                                true,
+                            );
+                        }
+                        self.in_flight_close.remove(&hwnd);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_always_allowed(config: &Config, app_name: &str) -> bool {
+    let norm = normalize_exe_name(app_name);
+    config
+        .always_allowed
+        .iter()
+        .any(|a| normalize_exe_name(a) == norm)
+}
+
+fn is_protected_from_kill(config: &Config, session_free: &[String], app_name: &str) -> bool {
+    let norm = normalize_exe_name(app_name);
+    is_always_allowed(config, app_name)
+        || config.free_apps.iter().any(|a| normalize_exe_name(a) == norm)
+        || session_free.iter().any(|a| normalize_exe_name(a) == norm)
+}
+
+fn terminate_if_single_window_pid(hwnd_raw: isize) -> bool {
+    let hwnd = win::hwnd_from_isize(hwnd_raw);
+    let mut target_pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
+    }
+    if target_pid == 0 {
+        return false;
+    }
+
+    // Safety guard: never hard-kill a shared host process if other real windows share the same PID.
+    let mut same_pid_windows = 0usize;
+    for w in win::enumerate_windows() {
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(win::hwnd_from_isize(w.hwnd), Some(&mut pid));
+        }
+        if pid == target_pid {
+            same_pid_windows += 1;
+        }
+    }
+    if same_pid_windows > 1 {
+        return false;
+    }
+
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, target_pid) else {
+            return false;
+        };
+        let ok = TerminateProcess(handle, 1).is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        ok
+    }
+}
+
+/// Starts a lightweight pipe bridge mapping `PipeCommand` into `WorkerEvent::Pipe`.
+pub fn forward_pipe_commands(pipe_rx: Receiver<PipeCommand>, worker_tx: Sender<WorkerEvent>) {
+    std::thread::Builder::new()
+        .name("slotlock-pipe-fwd".to_string())
+        .spawn(move || {
+            while let Ok(cmd) = pipe_rx.recv() {
+                if worker_tx.send(WorkerEvent::Pipe(cmd)).is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("failed to spawn pipe forwarder");
+}
+
+pub fn forward_tray_actions(tray_rx: Receiver<TrayAction>, worker_tx: Sender<WorkerEvent>) {
+    std::thread::Builder::new()
+        .name("slotlock-tray-fwd".to_string())
+        .spawn(move || {
+            while let Ok(act) = tray_rx.recv() {
+                if worker_tx.send(WorkerEvent::Tray(act)).is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("failed to spawn tray forwarder");
+}
