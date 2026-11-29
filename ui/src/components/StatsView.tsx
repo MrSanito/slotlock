@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
 import {
-  Area,
-  AreaChart,
   Bar,
   BarChart,
   CartesianGrid,
   Cell,
+  Line,
+  LineChart,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -29,7 +29,7 @@ interface Props {
 }
 
 type StatsMetric = "minutes" | "sessions";
-type ChartKind = "bar" | "area";
+type ChartKind = "line" | "bar";
 
 const GRANULARITY_TABS: { id: StatsGranularity; label: string }[] = [
   { id: "day", label: "D" },
@@ -80,7 +80,7 @@ export function StatsView({ initialStats, dataDir, onToast }: Props) {
     initialStats.granularity ?? "week"
   );
   const [metric, setMetric] = useState<StatsMetric>("minutes");
-  const [chartKind, setChartKind] = useState<ChartKind>("bar");
+  const [chartKind, setChartKind] = useState<ChartKind>("line");
   const [offset, setOffset] = useState<number>(0);
   const [stats, setStats] = useState<PeriodStatsSummary>(initialStats);
   const [loading, setLoading] = useState(false);
@@ -182,8 +182,19 @@ export function StatsView({ initialStats, dataDir, onToast }: Props) {
               })}
             </div>
 
-            {/* Bar vs Area Chart Switcher */}
+            {/* Line (first/default) vs Bar Chart Switcher */}
             <div className="grid grid-cols-2 rounded-xl bg-zinc-950 p-1 border border-zinc-800">
+              <button
+                onClick={() => setChartKind("line")}
+                className={`inline-flex items-center justify-center rounded-lg px-2.5 py-1.5 text-xs transition cursor-pointer ${
+                  chartKind === "line"
+                    ? "bg-zinc-800 text-zinc-100"
+                    : "text-zinc-500 hover:text-zinc-300"
+                }`}
+                title="Line Chart"
+              >
+                <TrendingUp className="h-3.5 w-3.5" />
+              </button>
               <button
                 onClick={() => setChartKind("bar")}
                 className={`inline-flex items-center justify-center rounded-lg px-2.5 py-1.5 text-xs transition cursor-pointer ${
@@ -194,17 +205,6 @@ export function StatsView({ initialStats, dataDir, onToast }: Props) {
                 title="Bar Chart"
               >
                 <BarChart2 className="h-3.5 w-3.5" />
-              </button>
-              <button
-                onClick={() => setChartKind("area")}
-                className={`inline-flex items-center justify-center rounded-lg px-2.5 py-1.5 text-xs transition cursor-pointer ${
-                  chartKind === "area"
-                    ? "bg-zinc-800 text-zinc-100"
-                    : "text-zinc-500 hover:text-zinc-300"
-                }`}
-                title="Trend Area Chart"
-              >
-                <TrendingUp className="h-3.5 w-3.5" />
               </button>
             </div>
           </div>
@@ -246,10 +246,44 @@ export function StatsView({ initialStats, dataDir, onToast }: Props) {
           </div>
         </div>
 
-        {/* Responsive Recharts Container */}
+        {/* Responsive Recharts Container (Line first, then Bar) */}
         <div className={`h-56 w-full ${loading ? "opacity-60" : ""}`}>
           <ResponsiveContainer width="100%" height="100%">
-            {chartKind === "bar" ? (
+            {chartKind === "line" ? (
+              <LineChart
+                data={stats.buckets}
+                margin={{ top: 10, right: 12, left: -16, bottom: 0 }}
+              >
+                <CartesianGrid
+                  vertical={false}
+                  stroke="#27272a"
+                  strokeDasharray="3 3"
+                />
+                <XAxis
+                  dataKey="label"
+                  axisLine={false}
+                  tickLine={false}
+                  interval={0}
+                  tick={{ fill: "#71717a", fontSize: 11 }}
+                />
+                <YAxis
+                  allowDecimals={false}
+                  axisLine={false}
+                  tickLine={false}
+                  tick={{ fill: "#71717a", fontSize: 11 }}
+                  tickFormatter={(v) => (metric === "minutes" ? `${v}m` : `${v}`)}
+                />
+                <Tooltip content={<ChartTooltip />} />
+                <Line
+                  type="monotone"
+                  dataKey={dataKey}
+                  stroke="#34d399"
+                  strokeWidth={2.5}
+                  dot={{ r: 3.5, fill: "#156145", stroke: "#34d399", strokeWidth: 1.5 }}
+                  activeDot={{ r: 5.5, fill: "#34d399", stroke: "#09090b", strokeWidth: 2 }}
+                />
+              </LineChart>
+            ) : (
               <BarChart
                 data={stats.buckets}
                 margin={{ top: 10, right: 8, left: -16, bottom: 0 }}
@@ -291,46 +325,6 @@ export function StatsView({ initialStats, dataDir, onToast }: Props) {
                   ))}
                 </Bar>
               </BarChart>
-            ) : (
-              <AreaChart
-                data={stats.buckets}
-                margin={{ top: 10, right: 8, left: -16, bottom: 0 }}
-              >
-                <defs>
-                  <linearGradient id="slotlockFocusGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#34d399" stopOpacity={0.45} />
-                    <stop offset="95%" stopColor="#156145" stopOpacity={0.02} />
-                  </linearGradient>
-                </defs>
-                <CartesianGrid
-                  vertical={false}
-                  stroke="#27272a"
-                  strokeDasharray="3 3"
-                />
-                <XAxis
-                  dataKey="label"
-                  axisLine={false}
-                  tickLine={false}
-                  interval={0}
-                  tick={{ fill: "#71717a", fontSize: 11 }}
-                />
-                <YAxis
-                  allowDecimals={false}
-                  axisLine={false}
-                  tickLine={false}
-                  tick={{ fill: "#71717a", fontSize: 11 }}
-                  tickFormatter={(v) => (metric === "minutes" ? `${v}m` : `${v}`)}
-                />
-                <Tooltip content={<ChartTooltip />} />
-                <Area
-                  type="monotone"
-                  dataKey={dataKey}
-                  stroke="#34d399"
-                  strokeWidth={2.5}
-                  fill="url(#slotlockFocusGrad)"
-                  activeDot={{ r: 5, fill: "#34d399", stroke: "#09090b", strokeWidth: 2 }}
-                />
-              </AreaChart>
             )}
           </ResponsiveContainer>
         </div>
