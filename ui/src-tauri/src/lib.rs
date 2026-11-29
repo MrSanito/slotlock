@@ -34,7 +34,7 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
-    HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ,
+    HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 use windows::Win32::UI::Shell::{
@@ -1083,7 +1083,7 @@ fn read_reg_string_value(hkey: HKEY, value_name: Option<&str>) -> Option<String>
         .as_ref()
         .map(|w| PCWSTR(w.as_ptr()))
         .unwrap_or(PCWSTR::null());
-    let mut val_type = 0u32;
+    let mut val_type = REG_VALUE_TYPE(0);
     let mut byte_len = 0u32;
     unsafe {
         if RegQueryValueExW(hkey, ptr, None, Some(&mut val_type), None, Some(&mut byte_len)).is_err()
@@ -1091,7 +1091,7 @@ fn read_reg_string_value(hkey: HKEY, value_name: Option<&str>) -> Option<String>
         {
             return None;
         }
-        if val_type != REG_SZ.0 && val_type != REG_EXPAND_SZ.0 {
+        if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
             return None;
         }
         let mut buf = vec![0u8; byte_len as usize];
