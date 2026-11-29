@@ -108,7 +108,8 @@ fn main() {
 
     log::init(&dir);
     log::install_panic_hook(dir.clone());
-    stats::prune_old_events(&dir, unix_seconds_now());
+    stats::migrate_legacy_events(&dir);
+    stats::recover_orphaned_checkpoint(&dir);
 
     let (mut cfg, created) = match load_or_init(&dir) {
         Ok(res) => res,
@@ -132,10 +133,11 @@ fn main() {
 
     let (tray_tx, tray_rx) = mpsc::channel::<TrayAction>();
     let initial_snapshot = TraySnapshot {
-        visual_mode: if session.is_enforcing() {
-            VisualMode::Active
-        } else {
-            VisualMode::Idle
+        visual_mode: match session {
+            session::SessionState::FlowRunning { .. } => VisualMode::Active,
+            session::SessionState::FlowPaused { .. } => VisualMode::Paused,
+            session::SessionState::BreakRunning { .. } => VisualMode::Break,
+            session::SessionState::Idle { .. } => VisualMode::Idle,
         },
         active_profile_id: cfg.session.active_profile.clone(),
         active_profile_name: cfg
@@ -150,9 +152,9 @@ fn main() {
                 name: p.name.clone(),
             })
             .collect(),
-        countdown_remaining_secs: session.countdown_remaining_secs(now),
+        flow_remaining_secs: session.remaining_secs(now),
+        flow_elapsed_secs: session.elapsed_secs(now),
         pending_config_remaining_secs: None,
-        cooldown_minutes: cfg.session.cooldown_minutes,
         dry_run: cfg.enforcement.dry_run,
         autostart: win::is_autostart_enabled(),
         toggle_hotkey: cfg.hotkeys.toggle_session.clone(),

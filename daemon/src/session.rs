@@ -3,47 +3,121 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Persisted session is only resumed if its last update was within 12 hours.
+/// Persisted running/paused session is only resumed if updated within 12 hours.
 const RESUME_MAX_AGE_SECS: u64 = 12 * 3600;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum SessionState {
-    Idle,
-    Active {
-        started_at: u64,
-        profile_id: String,
+    Idle {
+        #[serde(default)]
+        flow_cycle_count: u32,
     },
-    EndingCountdown {
-        started_at: u64,
+    FlowRunning {
+        flow_id: String,
         profile_id: String,
+        started_at: u64,
+        last_resumed_at: u64,
+        ends_at: u64, // 0 means open-ended count-up flow
+        planned_secs: u64,
+        accumulated_secs: u64,
+        #[serde(default)]
+        flow_cycle_count: u32,
+    },
+    FlowPaused {
+        flow_id: String,
+        profile_id: String,
+        started_at: u64,
+        remaining_secs: u64,
+        planned_secs: u64,
+        accumulated_secs: u64,
+        #[serde(default)]
+        flow_cycle_count: u32,
+    },
+    BreakRunning {
+        break_id: String,
+        profile_id: String,
+        started_at: u64,
         ends_at: u64,
+        planned_secs: u64,
+        #[serde(default)]
+        flow_cycle_count: u32,
     },
 }
 
 impl Default for SessionState {
     fn default() -> Self {
-        Self::Idle
+        Self::Idle {
+            flow_cycle_count: 0,
+        }
     }
 }
 
 impl SessionState {
+    /// Only active Flow sessions enforce app restrictions.
+    /// Idle, Paused, and Breaks have ZERO app restrictions!
     pub fn is_enforcing(&self) -> bool {
-        matches!(self, SessionState::Active { .. } | SessionState::EndingCountdown { .. })
+        matches!(self, SessionState::FlowRunning { .. })
     }
 
-    pub fn started_at(&self) -> Option<u64> {
+    pub fn phase_name(&self) -> &'static str {
         match self {
-            SessionState::Idle => None,
-            SessionState::Active { started_at, .. }
-            | SessionState::EndingCountdown { started_at, .. } => Some(*started_at),
+            SessionState::Idle { .. } => "idle",
+            SessionState::FlowRunning { .. } => "flow_running",
+            SessionState::FlowPaused { .. } => "flow_paused",
+            SessionState::BreakRunning { .. } => "break_running",
         }
     }
 
-    pub fn countdown_remaining_secs(&self, now_unix: u64) -> Option<u64> {
+    pub fn flow_cycle_count(&self) -> u32 {
         match self {
-            SessionState::EndingCountdown { ends_at, .. } => Some(ends_at.saturating_sub(now_unix)),
+            SessionState::Idle { flow_cycle_count }
+            | SessionState::FlowRunning {
+                flow_cycle_count, ..
+            }
+            | SessionState::FlowPaused {
+                flow_cycle_count, ..
+            }
+            | SessionState::BreakRunning {
+                flow_cycle_count, ..
+            } => *flow_cycle_count,
+        }
+    }
+
+    pub fn remaining_secs(&self, now_unix: u64) -> Option<u64> {
+        match self {
+            SessionState::FlowRunning { ends_at, .. } if *ends_at > 0 => {
+                Some(ends_at.saturating_sub(now_unix))
+            }
+            SessionState::FlowPaused { remaining_secs, .. } if *remaining_secs > 0 => {
+                Some(*remaining_secs)
+            }
+            SessionState::BreakRunning { ends_at, .. } => Some(ends_at.saturating_sub(now_unix)),
             _ => None,
+        }
+    }
+
+    pub fn elapsed_secs(&self, now_unix: u64) -> u64 {
+        match self {
+            SessionState::Idle { .. } => 0,
+            SessionState::FlowRunning {
+                accumulated_secs,
+                last_resumed_at,
+                ..
+            } => accumulated_secs.saturating_add(now_unix.saturating_sub(*last_resumed_at)),
+            SessionState::FlowPaused {
+                accumulated_secs, ..
+            } => *accumulated_secs,
+            SessionState::BreakRunning { started_at, .. } => now_unix.saturating_sub(*started_at),
+        }
+    }
+
+    pub fn planned_secs(&self) -> u64 {
+        match self {
+            SessionState::Idle { .. } => 0,
+            SessionState::FlowRunning { planned_secs, .. }
+            | SessionState::FlowPaused { planned_secs, .. }
+            | SessionState::BreakRunning { planned_secs, .. } => *planned_secs,
         }
     }
 }
@@ -67,36 +141,76 @@ pub fn session_path(dir: &Path) -> PathBuf {
 pub fn load_resumable_session(dir: &Path, now_unix: u64) -> SessionState {
     let path = session_path(dir);
     let Ok(raw) = fs::read_to_string(&path) else {
-        return SessionState::Idle;
+        return SessionState::default();
     };
     let Ok(persisted) = serde_json::from_str::<PersistedSession>(&raw) else {
-        return SessionState::Idle;
+        return SessionState::default();
     };
     if now_unix.saturating_sub(persisted.updated_at) > RESUME_MAX_AGE_SECS {
-        return SessionState::Idle;
+        return SessionState::default();
     }
     match persisted.state {
-        SessionState::Idle => SessionState::Idle,
-        SessionState::Active {
-            started_at,
+        SessionState::Idle { flow_cycle_count } => SessionState::Idle { flow_cycle_count },
+        SessionState::FlowRunning {
+            flow_id,
             profile_id,
-        } => SessionState::Active {
             started_at,
-            profile_id,
-        },
-        SessionState::EndingCountdown {
-            started_at,
-            profile_id,
+            last_resumed_at,
             ends_at,
+            planned_secs,
+            accumulated_secs,
+            flow_cycle_count,
+        } => {
+            if ends_at > 0 && now_unix >= ends_at {
+                SessionState::Idle { flow_cycle_count }
+            } else {
+                SessionState::FlowRunning {
+                    flow_id,
+                    profile_id,
+                    started_at,
+                    last_resumed_at,
+                    ends_at,
+                    planned_secs,
+                    accumulated_secs,
+                    flow_cycle_count,
+                }
+            }
+        }
+        SessionState::FlowPaused {
+            flow_id,
+            profile_id,
+            started_at,
+            remaining_secs,
+            planned_secs,
+            accumulated_secs,
+            flow_cycle_count,
+        } => SessionState::FlowPaused {
+            flow_id,
+            profile_id,
+            started_at,
+            remaining_secs,
+            planned_secs,
+            accumulated_secs,
+            flow_cycle_count,
+        },
+        SessionState::BreakRunning {
+            break_id,
+            profile_id,
+            started_at,
+            ends_at,
+            planned_secs,
+            flow_cycle_count,
         } => {
             if now_unix >= ends_at {
-                // Countdown finished while daemon was offline -> start idle so user is never trapped.
-                SessionState::Idle
+                SessionState::Idle { flow_cycle_count }
             } else {
-                SessionState::EndingCountdown {
-                    started_at,
+                SessionState::BreakRunning {
+                    break_id,
                     profile_id,
+                    started_at,
                     ends_at,
+                    planned_secs,
+                    flow_cycle_count,
                 }
             }
         }
@@ -133,29 +247,35 @@ mod tests {
     }
 
     #[test]
-    fn resumes_recent_active_session_and_expires_old_or_finished_countdown() {
+    fn resumes_recent_flow_and_expires_old_or_finished() {
         let dir = temp_dir("resume");
         let now = 1_700_000_000u64;
 
-        let active = SessionState::Active {
-            started_at: now - 300,
+        let active = SessionState::FlowRunning {
+            flow_id: "f1".to_string(),
             profile_id: "focus".to_string(),
+            started_at: now - 300,
+            last_resumed_at: now - 300,
+            ends_at: now + 1200,
+            planned_secs: 1500,
+            accumulated_secs: 0,
+            flow_cycle_count: 1,
         };
         save_session(&dir, &active, now);
         assert_eq!(load_resumable_session(&dir, now + 60), active);
         assert_eq!(
             load_resumable_session(&dir, now + RESUME_MAX_AGE_SECS + 1),
-            SessionState::Idle
+            SessionState::Idle {
+                flow_cycle_count: 0
+            }
         );
 
-        let ending = SessionState::EndingCountdown {
-            started_at: now - 300,
-            profile_id: "focus".to_string(),
-            ends_at: now + 600,
-        };
-        save_session(&dir, &ending, now);
-        assert_eq!(load_resumable_session(&dir, now + 100), ending);
-        assert_eq!(load_resumable_session(&dir, now + 600), SessionState::Idle);
+        assert_eq!(
+            load_resumable_session(&dir, now + 1300),
+            SessionState::Idle {
+                flow_cycle_count: 1
+            }
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

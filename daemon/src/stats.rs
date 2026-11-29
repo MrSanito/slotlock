@@ -1,15 +1,104 @@
-use crate::log::{format_utc_date, unix_seconds_now};
+use crate::log::{decompose_local, format_local_date, local_hour, unix_seconds_now};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const RETENTION_SECONDS: u64 = 90 * 86_400;
+pub const LEDGER_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LedgerKind {
+    Flow,
+    Break,
+    Block,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LedgerRecord {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub id: String,
+    pub kind: LedgerKind,
+    #[serde(default)]
+    pub started_at: u64,
+    #[serde(default)]
+    pub ended_at: u64,
+    #[serde(default)]
+    pub duration_secs: u64,
+    #[serde(default)]
+    pub planned_secs: u64,
+    #[serde(default)]
+    pub completed: bool,
+    #[serde(default)]
+    pub profile_id: String,
+    #[serde(default)]
+    pub local_date: String,
+    #[serde(default)]
+    pub local_hour: u32,
+    #[serde(default)]
+    pub app: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+fn default_schema_version() -> u32 {
+    LEDGER_SCHEMA_VERSION
+}
+
+/// Active checkpoint so crashes/reboots never erase an in-progress flow session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveFlowCheckpoint {
+    pub flow_id: String,
+    pub profile_id: String,
+    pub started_at: u64,
+    pub planned_secs: u64,
+    pub elapsed_secs: u64,
+    pub local_date: String,
+    pub local_hour: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeriodBucket {
+    pub label: String,
+    pub sub_label: String,
+    pub focus_minutes: u64,
+    pub flows: u64,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppBlockCount {
+    pub app: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeriodStatsSummary {
+    pub granularity: String,
+    pub offset: i32,
+    pub period_label: String,
+    pub flows_started: u64,
+    pub flows_completed: u64,
+    pub focus_minutes: u64,
+    pub breaks_started: u64,
+    pub breaks_completed: u64,
+    pub break_minutes: u64,
+    pub blocks_count: u64,
+    pub all_time_focus_minutes: u64,
+    pub all_time_flows: u64,
+    pub buckets: Vec<PeriodBucket>,
+    pub top_blocked_apps: Vec<AppBlockCount>,
+}
+
+/// Legacy compatibility event struct (for migrating old events.jsonl without losing a single minute).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum StatEvent {
+enum LegacyEvent {
     SessionStart {
         ts: u64,
         profile_id: String,
@@ -24,175 +113,444 @@ pub enum StatEvent {
         app: String,
         reason: String,
     },
-    EarlyExitStarted {
-        ts: u64,
-        profile_id: String,
-        cooldown_minutes: u32,
-    },
-    EarlyExitCancelled {
-        ts: u64,
-        profile_id: String,
-    },
+    #[serde(other)]
+    Other,
 }
 
-impl StatEvent {
-    pub fn ts(&self) -> u64 {
-        match self {
-            StatEvent::SessionStart { ts, .. }
-            | StatEvent::SessionEnd { ts, .. }
-            | StatEvent::Block { ts, .. }
-            | StatEvent::EarlyExitStarted { ts, .. }
-            | StatEvent::EarlyExitCancelled { ts, .. } => *ts,
-        }
-    }
+pub fn history_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("history")
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DailyMetric {
-    pub date: String,
-    pub focus_minutes: u64,
-    pub blocks: u64,
+pub fn ledger_path(data_dir: &Path) -> PathBuf {
+    history_dir(data_dir).join("focus_ledger.jsonl")
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AppBlockCount {
-    pub app: String,
-    pub count: u64,
+pub fn ledger_backup_path(data_dir: &Path) -> PathBuf {
+    history_dir(data_dir).join("focus_ledger.backup.jsonl")
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct StatsSummary {
-    pub days: Vec<DailyMetric>,
-    pub top_blocked_apps: Vec<AppBlockCount>,
-    pub total_focus_minutes: u64,
-    pub total_blocks: u64,
-    pub early_exits: u64,
+pub fn checkpoint_path(data_dir: &Path) -> PathBuf {
+    history_dir(data_dir).join("active_flow.json")
 }
 
-pub fn events_path(dir: &Path) -> PathBuf {
-    dir.join("events.jsonl")
+pub fn legacy_events_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("events.jsonl")
 }
 
-pub fn append_event(dir: &Path, event: &StatEvent) {
-    let _ = fs::create_dir_all(dir);
-    let path = events_path(dir);
-    if let Ok(line) = serde_json::to_string(event) {
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+pub fn append_ledger_record(data_dir: &Path, record: &LedgerRecord) {
+    let dir = history_dir(data_dir);
+    let _ = fs::create_dir_all(&dir);
+    let path = ledger_path(data_dir);
+    if let Ok(line) = serde_json::to_string(record) {
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
             let _ = writeln!(file, "{}", line);
+            let _ = file.sync_data();
+        }
+        // Keep secondary backup copy synced for resilience across updates.
+        let _ = fs::copy(&path, ledger_backup_path(data_dir));
+    }
+}
+
+pub fn save_active_checkpoint(data_dir: &Path, cp: &ActiveFlowCheckpoint) {
+    let dir = history_dir(data_dir);
+    let _ = fs::create_dir_all(&dir);
+    let path = checkpoint_path(data_dir);
+    let tmp = dir.join("active_flow.json.tmp");
+    if let Ok(json) = serde_json::to_string_pretty(cp) {
+        if fs::write(&tmp, format!("{}\n", json)).is_ok() {
+            let _ = fs::remove_file(&path);
+            let _ = fs::rename(&tmp, &path);
         }
     }
 }
 
-pub fn prune_old_events(dir: &Path, now_ts: u64) {
-    let path = events_path(dir);
-    if !path.exists() {
-        return;
-    }
-    let cutoff = now_ts.saturating_sub(RETENTION_SECONDS);
+pub fn clear_active_checkpoint(data_dir: &Path) {
+    let _ = fs::remove_file(checkpoint_path(data_dir));
+}
+
+/// If a previous run crashed/rebooted while a Flow was active, recover its recorded elapsed seconds
+/// into the permanent ledger so no focused minutes are lost.
+pub fn recover_orphaned_checkpoint(data_dir: &Path) {
+    let path = checkpoint_path(data_dir);
     let Ok(raw) = fs::read_to_string(&path) else {
         return;
     };
-    let mut kept = Vec::new();
-    let mut pruned = false;
+    let Ok(cp) = serde_json::from_str::<ActiveFlowCheckpoint>(&raw) else {
+        let _ = fs::remove_file(&path);
+        return;
+    };
+    if cp.elapsed_secs >= 10 {
+        let existing = load_ledger(data_dir);
+        if !existing.iter().any(|r| r.id == cp.flow_id) {
+            append_ledger_record(
+                data_dir,
+                &LedgerRecord {
+                    schema_version: LEDGER_SCHEMA_VERSION,
+                    id: cp.flow_id,
+                    kind: LedgerKind::Flow,
+                    started_at: cp.started_at,
+                    ended_at: cp.started_at + cp.elapsed_secs,
+                    duration_secs: cp.elapsed_secs,
+                    planned_secs: cp.planned_secs,
+                    completed: cp.planned_secs > 0 && cp.elapsed_secs >= cp.planned_secs,
+                    profile_id: cp.profile_id,
+                    local_date: cp.local_date,
+                    local_hour: cp.local_hour,
+                    app: String::new(),
+                    reason: String::new(),
+                },
+            );
+        }
+    }
+    let _ = fs::remove_file(&path);
+}
+
+/// Idempotently imports any legacy `events.jsonl` records into `history/focus_ledger.jsonl`
+/// so historical work before the Flow upgrade is preserved permanently.
+pub fn migrate_legacy_events(data_dir: &Path) {
+    let leg_path = legacy_events_path(data_dir);
+    let Ok(raw) = fs::read_to_string(&leg_path) else {
+        return;
+    };
+    let existing = load_ledger(data_dir);
+    let known_ids: HashSet<String> = existing.into_iter().map(|r| r.id).collect();
+
+    let mut open_start: Option<(u64, String)> = None;
+    for (idx, line) in raw.lines().enumerate() {
+        let Ok(ev) = serde_json::from_str::<LegacyEvent>(line.trim()) else {
+            continue;
+        };
+        match ev {
+            LegacyEvent::SessionStart { ts, profile_id } => {
+                if open_start.is_none() {
+                    open_start = Some((ts, profile_id));
+                }
+            }
+            LegacyEvent::SessionEnd {
+                ts,
+                profile_id,
+                early_exit,
+            } => {
+                if let Some((start, pid)) = open_start.take() {
+                    let id = format!("legacy_flow_{}_{}", start, ts);
+                    if !known_ids.contains(&id) {
+                        append_ledger_record(
+                            data_dir,
+                            &LedgerRecord {
+                                schema_version: LEDGER_SCHEMA_VERSION,
+                                id,
+                                kind: LedgerKind::Flow,
+                                started_at: start,
+                                ended_at: ts,
+                                duration_secs: ts.saturating_sub(start),
+                                planned_secs: 0,
+                                completed: !early_exit,
+                                profile_id: if profile_id.is_empty() { pid } else { profile_id },
+                                local_date: format_local_date(start),
+                                local_hour: local_hour(start),
+                                app: String::new(),
+                                reason: String::new(),
+                            },
+                        );
+                    }
+                }
+            }
+            LegacyEvent::Block { ts, app, reason } => {
+                let id = format!("legacy_block_{}_{}", ts, idx);
+                if !known_ids.contains(&id) {
+                    append_ledger_record(
+                        data_dir,
+                        &LedgerRecord {
+                            schema_version: LEDGER_SCHEMA_VERSION,
+                            id,
+                            kind: LedgerKind::Block,
+                            started_at: ts,
+                            ended_at: ts,
+                            duration_secs: 0,
+                            planned_secs: 0,
+                            completed: false,
+                            profile_id: String::new(),
+                            local_date: format_local_date(ts),
+                            local_hour: local_hour(ts),
+                            app,
+                            reason,
+                        },
+                    );
+                }
+            }
+            LegacyEvent::Other => {}
+        }
+    }
+}
+
+pub fn load_ledger(data_dir: &Path) -> Vec<LedgerRecord> {
+    let primary = ledger_path(data_dir);
+    let path = if primary.exists() {
+        primary
+    } else {
+        let bak = ledger_backup_path(data_dir);
+        if bak.exists() {
+            bak
+        } else {
+            return Vec::new();
+        }
+    };
+
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    let mut seen_ids = HashSet::new();
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        match serde_json::from_str::<StatEvent>(trimmed) {
-            Ok(ev) if ev.ts() >= cutoff => kept.push(trimmed.to_string()),
-            Ok(_) => pruned = true,
-            Err(_) => pruned = true,
+        if let Ok(mut rec) = serde_json::from_str::<LedgerRecord>(trimmed) {
+            if rec.local_date.is_empty() && rec.started_at > 0 {
+                rec.local_date = format_local_date(rec.started_at);
+                rec.local_hour = local_hour(rec.started_at);
+            }
+            if rec.id.is_empty() || seen_ids.insert(rec.id.clone()) {
+                records.push(rec);
+            }
         }
     }
-    if pruned {
-        let content = if kept.is_empty() {
-            String::new()
-        } else {
-            format!("{}\n", kept.join("\n"))
-        };
-        let _ = fs::write(path, content);
-    }
+    records
 }
 
-pub fn load_events(dir: &Path) -> Vec<StatEvent> {
-    let path = events_path(dir);
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
+pub fn query_period(
+    data_dir: &Path,
+    granularity: &str,
+    offset: i32,
+    live_flow: Option<(u64, u64, String)>, // (started_at, elapsed_secs, profile_id)
+) -> PeriodStatsSummary {
+    migrate_legacy_events(data_dir);
+    let mut records = load_ledger(data_dir);
+    let now_unix = unix_seconds_now();
+
+    if let Some((started_at, elapsed_secs, profile_id)) = live_flow {
+        if elapsed_secs > 0 {
+            records.push(LedgerRecord {
+                schema_version: LEDGER_SCHEMA_VERSION,
+                id: "__live_flow__".to_string(),
+                kind: LedgerKind::Flow,
+                started_at,
+                ended_at: started_at + elapsed_secs,
+                duration_secs: elapsed_secs,
+                planned_secs: 0,
+                completed: false,
+                profile_id,
+                local_date: format_local_date(started_at),
+                local_hour: local_hour(started_at),
+                app: String::new(),
+                reason: String::new(),
+            });
+        }
+    }
+
+    compute_period_stats(&records, now_unix, granularity, offset)
+}
+
+pub fn compute_period_stats(
+    records: &[LedgerRecord],
+    now_unix: u64,
+    granularity: &str,
+    offset: i32,
+) -> PeriodStatsSummary {
+    let (now_y, now_m, now_d, now_h, _, _) = decompose_local(now_unix);
+
+    let mut all_time_focus_secs = 0u64;
+    let mut all_time_flows = 0u64;
+    for r in records {
+        if r.kind == LedgerKind::Flow {
+            all_time_focus_secs += r.duration_secs;
+            all_time_flows += 1;
+        }
+    }
+
+    let gran = match granularity {
+        "day" | "week" | "month" | "year" => granularity,
+        _ => "week",
     };
-    raw.lines()
-        .filter_map(|line| serde_json::from_str::<StatEvent>(line.trim()).ok())
-        .collect()
-}
 
-pub fn summarize(dir: &Path, active_since_ts: Option<u64>) -> StatsSummary {
-    let events = load_events(dir);
-    aggregate_events(&events, unix_seconds_now(), active_since_ts)
-}
+    let (period_label, mut buckets, target_keys): (String, Vec<PeriodBucket>, Vec<String>) =
+        match gran {
+            "day" => {
+                let (y, m, d) = shift_days(now_y, now_m, now_d, offset);
+                let date_str = fmt_ymd(y, m, d);
+                let label = format!("{} {}, {}", month_short(m), d, y);
+                let mut b = Vec::with_capacity(24);
+                let mut keys = Vec::with_capacity(24);
+                let is_today = y == now_y && m == now_m && d == now_d;
+                for h in 0..24u32 {
+                    let short = if h % 3 == 0 {
+                        match h {
+                            0 => "12a".to_string(),
+                            12 => "12p".to_string(),
+                            1..=11 => format!("{}a", h),
+                            _ => format!("{}p", h - 12),
+                        }
+                    } else {
+                        String::new()
+                    };
+                    b.push(PeriodBucket {
+                        label: short,
+                        sub_label: format!("{:02}:00", h),
+                        focus_minutes: 0,
+                        flows: 0,
+                        is_current: is_today && h == now_h,
+                    });
+                    keys.push(format!("{}#{:02}", date_str, h));
+                }
+                (label, b, keys)
+            }
+            "month" => {
+                let (y, m) = shift_months(now_y, now_m, offset);
+                let dim = days_in_month(y, m);
+                let label = format!("{} {}", month_full(m), y);
+                let mut b = Vec::with_capacity(dim as usize);
+                let mut keys = Vec::with_capacity(dim as usize);
+                let is_cur_month = y == now_y && m == now_m;
+                for day in 1..=dim {
+                    let show_lbl = day == 1 || day % 5 == 0 || day == dim;
+                    b.push(PeriodBucket {
+                        label: if show_lbl { day.to_string() } else { String::new() },
+                        sub_label: format!("{} {}", month_short(m), day),
+                        focus_minutes: 0,
+                        flows: 0,
+                        is_current: is_cur_month && day == now_d,
+                    });
+                    keys.push(fmt_ymd(y, m, day));
+                }
+                (label, b, keys)
+            }
+            "year" => {
+                let y = now_y + offset;
+                let label = y.to_string();
+                let short_months = ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"];
+                let mut b = Vec::with_capacity(12);
+                let mut keys = Vec::with_capacity(12);
+                for m in 1..=12u32 {
+                    b.push(PeriodBucket {
+                        label: short_months[(m - 1) as usize].to_string(),
+                        sub_label: format!("{} {}", month_full(m), y),
+                        focus_minutes: 0,
+                        flows: 0,
+                        is_current: y == now_y && m == now_m,
+                    });
+                    keys.push(format!("{:04}-{:02}", y, m));
+                }
+                (label, b, keys)
+            }
+            _ => {
+                // "week": Monday -> Sunday
+                let wd = weekday_mon0(now_y, now_m, now_d) as i32;
+                let (mon_y, mon_m, mon_d) = shift_days(now_y, now_m, now_d, -wd + offset * 7);
+                let (sun_y, sun_m, sun_d) = shift_days(mon_y, mon_m, mon_d, 6);
+                let label = if mon_y == sun_y && mon_m == sun_m {
+                    format!("{} {}–{}, {}", month_full(mon_m), mon_d, sun_d, sun_y)
+                } else if mon_y == sun_y {
+                    format!(
+                        "{} {} – {} {}, {}",
+                        month_short(mon_m),
+                        mon_d,
+                        month_short(sun_m),
+                        sun_d,
+                        sun_y
+                    )
+                } else {
+                    format!(
+                        "{} {}, {} – {} {}, {}",
+                        month_short(mon_m),
+                        mon_d,
+                        mon_y,
+                        month_short(sun_m),
+                        sun_d,
+                        sun_y
+                    )
+                };
+                let day_letters = ["M", "T", "W", "T", "F", "S", "S"];
+                let today_str = fmt_ymd(now_y, now_m, now_d);
+                let mut b = Vec::with_capacity(7);
+                let mut keys = Vec::with_capacity(7);
+                for i in 0..7i32 {
+                    let (dy, dm, dd) = shift_days(mon_y, mon_m, mon_d, i);
+                    let k = fmt_ymd(dy, dm, dd);
+                    b.push(PeriodBucket {
+                        label: day_letters[i as usize].to_string(),
+                        sub_label: format!("{} {}", month_short(dm), dd),
+                        focus_minutes: 0,
+                        flows: 0,
+                        is_current: k == today_str,
+                    });
+                    keys.push(k);
+                }
+                (label, b, keys)
+            }
+        };
 
-pub fn aggregate_events(
-    events: &[StatEvent],
-    now_ts: u64,
-    active_since_ts: Option<u64>,
-) -> StatsSummary {
-    let mut daily_focus_secs: BTreeMap<String, u64> = BTreeMap::new();
-    let mut daily_blocks: BTreeMap<String, u64> = BTreeMap::new();
+    let key_index: HashMap<&str, usize> = target_keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.as_str(), i))
+        .collect();
+
+    let mut bucket_secs = vec![0u64; buckets.len()];
+    let mut flows_started = 0u64;
+    let mut flows_completed = 0u64;
+    let mut period_focus_secs = 0u64;
+    let mut breaks_started = 0u64;
+    let mut breaks_completed = 0u64;
+    let mut period_break_secs = 0u64;
+    let mut blocks_count = 0u64;
     let mut app_blocks: HashMap<String, u64> = HashMap::new();
-    let mut early_exits: u64 = 0;
 
-    let mut open_session_start: Option<u64> = None;
+    for r in records {
+        let rec_date = if !r.local_date.is_empty() {
+            r.local_date.as_str()
+        } else {
+            continue;
+        };
+        let lookup_key = match gran {
+            "day" => format!("{}#{:02}", rec_date, r.local_hour),
+            "year" => rec_date.get(0..7).unwrap_or("").to_string(),
+            _ => rec_date.to_string(),
+        };
+        let Some(&b_idx) = key_index.get(lookup_key.as_str()) else {
+            continue;
+        };
 
-    for ev in events {
-        match ev {
-            StatEvent::SessionStart { ts, .. } => {
-                if open_session_start.is_none() {
-                    open_session_start = Some(*ts);
+        match r.kind {
+            LedgerKind::Flow => {
+                flows_started += 1;
+                if r.completed {
+                    flows_completed += 1;
+                }
+                period_focus_secs += r.duration_secs;
+                bucket_secs[b_idx] += r.duration_secs;
+                buckets[b_idx].flows += 1;
+            }
+            LedgerKind::Break => {
+                breaks_started += 1;
+                if r.completed {
+                    breaks_completed += 1;
+                }
+                period_break_secs += r.duration_secs;
+            }
+            LedgerKind::Block => {
+                blocks_count += 1;
+                if !r.app.is_empty() {
+                    *app_blocks.entry(r.app.clone()).or_default() += 1;
                 }
             }
-            StatEvent::SessionEnd { ts, early_exit, .. } => {
-                if *early_exit {
-                    early_exits += 1;
-                }
-                if let Some(start) = open_session_start.take() {
-                    add_session_span(&mut daily_focus_secs, start, *ts);
-                }
-            }
-            StatEvent::Block { ts, app, .. } => {
-                let day = format_utc_date(*ts);
-                *daily_blocks.entry(day).or_default() += 1;
-                *app_blocks.entry(app.clone()).or_default() += 1;
-            }
-            StatEvent::EarlyExitStarted { .. } | StatEvent::EarlyExitCancelled { .. } => {}
+            LedgerKind::Unknown => {}
         }
     }
 
-    if let Some(start) = active_since_ts.or(open_session_start) {
-        if now_ts > start {
-            add_session_span(&mut daily_focus_secs, start, now_ts);
-        }
+    for (i, secs) in bucket_secs.into_iter().enumerate() {
+        buckets[i].focus_minutes = secs / 60;
     }
-
-    let mut all_days: BTreeMap<String, DailyMetric> = BTreeMap::new();
-    for (day, secs) in daily_focus_secs {
-        let entry = all_days.entry(day.clone()).or_insert_with(|| DailyMetric {
-            date: day,
-            focus_minutes: 0,
-            blocks: 0,
-        });
-        entry.focus_minutes = secs / 60;
-    }
-    for (day, count) in daily_blocks {
-        let entry = all_days.entry(day.clone()).or_insert_with(|| DailyMetric {
-            date: day,
-            focus_minutes: 0,
-            blocks: 0,
-        });
-        entry.blocks = count;
-    }
-
-    let days: Vec<DailyMetric> = all_days.into_values().collect();
-    let total_focus_minutes = days.iter().map(|d| d.focus_minutes).sum();
-    let total_blocks = days.iter().map(|d| d.blocks).sum();
 
     let mut top_blocked_apps: Vec<AppBlockCount> = app_blocks
         .into_iter()
@@ -201,26 +559,161 @@ pub fn aggregate_events(
     top_blocked_apps.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.app.cmp(&b.app)));
     top_blocked_apps.truncate(10);
 
-    StatsSummary {
-        days,
+    PeriodStatsSummary {
+        granularity: gran.to_string(),
+        offset,
+        period_label,
+        flows_started,
+        flows_completed,
+        focus_minutes: period_focus_secs / 60,
+        breaks_started,
+        breaks_completed,
+        break_minutes: period_break_secs / 60,
+        blocks_count,
+        all_time_focus_minutes: all_time_focus_secs / 60,
+        all_time_flows,
+        buckets,
         top_blocked_apps,
-        total_focus_minutes,
-        total_blocks,
-        early_exits,
     }
 }
 
-fn add_session_span(daily_focus_secs: &mut BTreeMap<String, u64>, start: u64, end: u64) {
-    if end <= start {
-        return;
+pub fn export_history_files(data_dir: &Path) -> Result<(String, String), String> {
+    migrate_legacy_events(data_dir);
+    let records = load_ledger(data_dir);
+    let dir = history_dir(data_dir);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+    let json_path = dir.join("slotlock-history-backup.json");
+    let json_pretty = serde_json::to_string_pretty(&records).map_err(|e| e.to_string())?;
+    fs::write(&json_path, format!("{}\n", json_pretty)).map_err(|e| e.to_string())?;
+
+    // Also build daily CSV summary
+    let mut daily: BTreeMap<String, (u64, u64, u64, u64)> = BTreeMap::new();
+    for r in &records {
+        let entry = daily.entry(r.local_date.clone()).or_insert((0, 0, 0, 0));
+        match r.kind {
+            LedgerKind::Flow => {
+                entry.0 += 1;
+                if r.completed {
+                    entry.1 += 1;
+                }
+                entry.2 += r.duration_secs / 60;
+            }
+            LedgerKind::Block => entry.3 += 1,
+            _ => {}
+        }
     }
-    let mut cursor = start;
-    while cursor < end {
-        let day_end = ((cursor / 86_400) + 1) * 86_400;
-        let segment_end = end.min(day_end);
-        let day = format_utc_date(cursor);
-        *daily_focus_secs.entry(day).or_default() += segment_end - cursor;
-        cursor = segment_end;
+    let mut csv = String::from("date,flows_started,flows_completed,focus_minutes,blocks\n");
+    for (date, (fs_cnt, fc_cnt, mins, blk)) in daily {
+        csv.push_str(&format!("{},{},{},{},{}\n", date, fs_cnt, fc_cnt, mins, blk));
+    }
+    let csv_path = data_dir.join("slotlock-stats.csv");
+    fs::write(&csv_path, csv).map_err(|e| e.to_string())?;
+
+    Ok((csv_path.display().to_string(), json_path.display().to_string()))
+}
+
+fn fmt_ymd(y: i32, m: u32, d: u32) -> String {
+    format!("{:04}-{:02}-{:02}", y, m, d)
+}
+
+fn is_leap(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let mut y = y as i64;
+    let m = m as i64;
+    let d = d as i64;
+    y -= if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year as i32, m as u32, d as u32)
+}
+
+fn shift_days(y: i32, m: u32, d: u32, delta: i32) -> (i32, u32, u32) {
+    let total = days_from_civil(y, m, d) + (delta as i64);
+    civil_from_days(total)
+}
+
+fn shift_months(y: i32, m: u32, delta: i32) -> (i32, u32) {
+    let total = y * 12 + ((m as i32) - 1) + delta;
+    let ny = total.div_euclid(12);
+    let nm = (total.rem_euclid(12) + 1) as u32;
+    (ny, nm)
+}
+
+/// Returns Monday=0 .. Sunday=6.
+fn weekday_mon0(y: i32, m: u32, d: u32) -> u32 {
+    // 1970-01-01 was Thursday (index 3 in Mon=0..Sun=6)
+    let days = days_from_civil(y, m, d);
+    ((days + 3).rem_euclid(7)) as u32
+}
+
+fn month_short(m: u32) -> &'static str {
+    match m {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "",
+    }
+}
+
+fn month_full(m: u32) -> &'static str {
+    match m {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        12 => "December",
+        _ => "",
     }
 }
 
@@ -229,39 +722,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn aggregates_focus_blocks_and_early_exits() {
-        let base = 1_700_000_000u64;
-        let events = vec![
-            StatEvent::SessionStart {
-                ts: base,
+    fn computes_daily_weekly_monthly_yearly_buckets() {
+        let base_ts = 1_795_922_322u64; // 2026-11-29 in +05:30 local
+        let local_d = format_local_date(base_ts);
+        let h = local_hour(base_ts);
+
+        let records = vec![
+            LedgerRecord {
+                schema_version: 1,
+                id: "f1".to_string(),
+                kind: LedgerKind::Flow,
+                started_at: base_ts,
+                ended_at: base_ts + 1500,
+                duration_secs: 1500,
+                planned_secs: 1500,
+                completed: true,
                 profile_id: "focus".to_string(),
+                local_date: local_d.clone(),
+                local_hour: h,
+                app: String::new(),
+                reason: String::new(),
             },
-            StatEvent::Block {
-                ts: base + 60,
-                app: "notepad.exe".to_string(),
-                reason: "not_in_profile".to_string(),
-            },
-            StatEvent::Block {
-                ts: base + 120,
-                app: "notepad.exe".to_string(),
-                reason: "not_in_profile".to_string(),
-            },
-            StatEvent::Block {
-                ts: base + 180,
-                app: "brave.exe".to_string(),
-                reason: "slot_taken".to_string(),
-            },
-            StatEvent::SessionEnd {
-                ts: base + 1500, // 25 minutes
+            LedgerRecord {
+                schema_version: 1,
+                id: "b1".to_string(),
+                kind: LedgerKind::Break,
+                started_at: base_ts + 1500,
+                ended_at: base_ts + 1800,
+                duration_secs: 300,
+                planned_secs: 300,
+                completed: true,
                 profile_id: "focus".to_string(),
-                early_exit: true,
+                local_date: local_d.clone(),
+                local_hour: h,
+                app: String::new(),
+                reason: String::new(),
+            },
+            LedgerRecord {
+                schema_version: 1,
+                id: "k1".to_string(),
+                kind: LedgerKind::Block,
+                started_at: base_ts + 100,
+                ended_at: base_ts + 100,
+                duration_secs: 0,
+                planned_secs: 0,
+                completed: false,
+                profile_id: "focus".to_string(),
+                local_date: local_d,
+                local_hour: h,
+                app: "Discord.exe".to_string(),
+                reason: "not_in_profile".to_string(),
             },
         ];
-        let summary = aggregate_events(&events, base + 2000, None);
-        assert_eq!(summary.total_focus_minutes, 25);
-        assert_eq!(summary.total_blocks, 3);
-        assert_eq!(summary.early_exits, 1);
-        assert_eq!(summary.top_blocked_apps[0].app, "notepad.exe");
-        assert_eq!(summary.top_blocked_apps[0].count, 2);
+
+        for gran in ["day", "week", "month", "year"] {
+            let s = compute_period_stats(&records, base_ts + 2000, gran, 0);
+            assert_eq!(s.flows_started, 1);
+            assert_eq!(s.flows_completed, 1);
+            assert_eq!(s.focus_minutes, 25);
+            assert_eq!(s.break_minutes, 5);
+            assert_eq!(s.blocks_count, 1);
+        }
+    }
+
+    #[test]
+    fn preserves_unknown_future_schema_lines() {
+        let line = r#"{"schema_version":2,"id":"future1","kind":"super_flow","started_at":1700000000,"extra_field":true}"#;
+        let parsed: LedgerRecord = serde_json::from_str(line).expect("future schema should parse safely");
+        assert_eq!(parsed.kind, LedgerKind::Unknown);
+        assert_eq!(parsed.id, "future1");
     }
 }

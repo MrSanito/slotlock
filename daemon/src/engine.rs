@@ -189,6 +189,100 @@ fn contains_exe(list: &[String], norm_exe: &str) -> bool {
     list.iter().any(|entry| normalize_exe_name(entry) == norm_exe)
 }
 
+const PROTECTED_EXES: &[&str] = &[
+    // OS shell & accessibility hosts
+    "explorer.exe",
+    "taskmgr.exe",
+    "systemsettings.exe",
+    "applicationframehost.exe",
+    "searchhost.exe",
+    "startmenuexperiencehost.exe",
+    "shellhost.exe",
+    "textinputhost.exe",
+    "runtimebroker.exe",
+    "smartscreen.exe",
+    "sihost.exe",
+    "securityhealthsystray.exe",
+    "crossdeviceresume.exe",
+    "appactions.exe",
+    // SlotLock & embedded WebView2
+    "slotlock.exe",
+    "slotlock-ui.exe",
+    "msedgewebview2.exe",
+    // Shells, build helpers, dev runtimes, databases, containers, productivity launchers
+    "agy.exe",
+    "conhost.exe",
+    "openconsole.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "winpty-agent.exe",
+    "node.exe",
+    "npm.exe",
+    "pnpm.exe",
+    "bun.exe",
+    "deno.exe",
+    "python.exe",
+    "pythonw.exe",
+    "uv.exe",
+    "cargo.exe",
+    "rustc.exe",
+    "rustup.exe",
+    "rust-analyzer.exe",
+    "go.exe",
+    "git.exe",
+    "ssh.exe",
+    "ssh-agent.exe",
+    "gh.exe",
+    "java.exe",
+    "javaw.exe",
+    "dotnet.exe",
+    "msbuild.exe",
+    "adb.exe",
+    "qemu-system-x86_64.exe",
+    "emulator.exe",
+    "postgres.exe",
+    "pg_ctl.exe",
+    "mysqld.exe",
+    "mongod.exe",
+    "redis-server.exe",
+    "ollama.exe",
+    "ollama app.exe",
+    "kubectl.exe",
+    "containerd-shim-runhcs-v1.exe",
+    "raycast.exe",
+    "powertoys.exe",
+];
+
+/// Built-in safeguard ensuring Docker, WSL, OS hosts, and core dev toolchains are NEVER blocked or killed.
+pub fn is_protected_system_or_devtool(exe_name: &str, exe_path: Option<&str>) -> bool {
+    let norm = normalize_exe_name(exe_name);
+    if norm.is_empty() {
+        return false;
+    }
+    if PROTECTED_EXES.contains(&norm.as_str()) {
+        return true;
+    }
+    if norm.starts_with("com.docker.")
+        || norm.starts_with("docker")
+        || norm.starts_with("wsl")
+        || norm.starts_with("vmmem")
+        || norm.starts_with("powertoys.")
+    {
+        return true;
+    }
+    if let Some(path) = exe_path {
+        let lower = path.to_ascii_lowercase().replace('/', "\\");
+        if lower.contains("\\program files\\docker\\")
+            || lower.contains("\\docker\\docker\\")
+            || lower.contains("\\programs\\slotlock\\")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Pure 6-step decision function matching PRD §9 without Win32 calls.
 /// `candidate_hwnd`: pass `Some(hwnd)` when evaluating a specific window already present in `live`
 /// so it is not double-counted against `max_windows`.
@@ -231,8 +325,9 @@ pub fn decide_with_overrides(
         return Decision::Allow;
     }
 
-    // 1. Always allowed, free app, or temporary per-session free app
-    if contains_exe(&config.always_allowed, &norm)
+    // 1. Built-in Docker/devtool/system safeguard, always_allowed, free_apps, or temporary per-session free app
+    if is_protected_system_or_devtool(&app.name, app.path.as_deref())
+        || contains_exe(&config.always_allowed, &norm)
         || contains_exe(&config.free_apps, &norm)
         || contains_exe(session_free_apps, &norm)
     {
@@ -660,5 +755,37 @@ mod tests {
         );
         let closed_hwnds: Vec<isize> = actions.iter().map(|a| a.hwnd).collect();
         assert_eq!(closed_hwnds, vec![1, 3]);
+    }
+
+    #[test]
+    fn protects_docker_wsl_and_devtools_during_active_session() {
+        let cfg = Config::default();
+        let live = LiveState::default();
+        let protected = [
+            AppRef {
+                name: "Docker Desktop.exe".to_string(),
+                path: Some(r"C:\Program Files\Docker\Docker\frontend\Docker Desktop.exe".to_string()),
+            },
+            AppRef {
+                name: "com.docker.backend.exe".to_string(),
+                path: Some(r"C:\Program Files\Docker\Docker\resources\com.docker.backend.exe".to_string()),
+            },
+            AppRef::from_name("wslservice.exe"),
+            AppRef::from_name("node.exe"),
+            AppRef::from_name("PowerToys.PowerLauncher.exe"),
+            AppRef::from_name("Raycast.exe"),
+        ];
+        for app in protected {
+            assert_eq!(
+                decide(&cfg, true, &live, None, 0, &app, None),
+                Decision::Allow,
+                "expected {} to remain protected",
+                app.name
+            );
+        }
+        assert_eq!(
+            decide(&cfg, true, &live, None, 0, &AppRef::from_name("Discord.exe"), None),
+            Decision::Deny(Reason::NotInProfile)
+        );
     }
 }

@@ -36,6 +36,9 @@ const CMD_QUICK_START: usize = 1010;
 const CMD_END_SESSION: usize = 1002;
 const CMD_FORCE_END_SESSION: usize = 1011;
 const CMD_CANCEL_COUNTDOWN: usize = 1003;
+const CMD_PAUSE_OR_RESUME: usize = 1012;
+const CMD_TAKE_BREAK: usize = 1013;
+const CMD_SHOW_TIMER: usize = 1014;
 const CMD_TOGGLE_DRY_RUN: usize = 1004;
 const CMD_TOGGLE_AUTOSTART: usize = 1005;
 const CMD_OPEN_SETTINGS: usize = 1006;
@@ -50,7 +53,8 @@ const MIN_NOTIFY_INTERVAL: Duration = Duration::from_secs(1);
 pub enum VisualMode {
     Idle,
     Active,
-    Countdown,
+    Paused,
+    Break,
 }
 
 #[derive(Debug, Clone)]
@@ -65,9 +69,9 @@ pub struct TraySnapshot {
     pub active_profile_id: String,
     pub active_profile_name: String,
     pub profiles: Vec<ProfileEntry>,
-    pub countdown_remaining_secs: Option<u64>,
+    pub flow_remaining_secs: Option<u64>,
+    pub flow_elapsed_secs: u64,
     pub pending_config_remaining_secs: Option<u64>,
-    pub cooldown_minutes: u32,
     pub dry_run: bool,
     pub autostart: bool,
     pub toggle_hotkey: String,
@@ -85,14 +89,14 @@ pub struct BalloonNotice {
 pub enum TrayAction {
     ToggleSession,
     QuickStartSession,
-    RequestEndSession,
+    PauseOrResumeFlow,
+    StartBreak,
     ForceEndSession,
-    CancelCountdown,
     SwitchProfile(String),
     ToggleDryRun,
     ToggleAutostart,
     ReloadConfig,
-    CountdownTick,
+    TimerTick,
     Quit,
 }
 
@@ -151,9 +155,13 @@ impl TrayBridge {
     }
 
     /// Launches `slotlock-ui.exe --pick` if installed beside `slotlock.exe`.
-    /// Returns `false` if the UI binary is not present so the caller can fall back to quick start.
     pub fn open_picker(&self) -> bool {
         launch_ui(Some("--pick"))
+    }
+
+    /// Launches the always-on-top compact Flow Timer widget (`slotlock-ui.exe --timer`).
+    pub fn open_timer_widget(&self) -> bool {
+        launch_ui(Some("--timer"))
     }
 }
 
@@ -296,7 +304,9 @@ unsafe extern "system" fn tray_wndproc(
     match msg {
         WM_TRAY_CALLBACK => {
             let event = (lparam.0 as u32) & 0xFFFF;
-            if event == WM_RBUTTONUP || event == WM_CONTEXTMENU || event == WM_LBUTTONUP {
+            if event == WM_LBUTTONUP {
+                let _ = launch_ui(None);
+            } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
                 show_context_menu(hwnd);
             }
             LRESULT(0)
@@ -331,7 +341,7 @@ unsafe extern "system" fn tray_wndproc(
         WM_TIMER => {
             if wparam.0 == TIMER_COUNTDOWN_ID {
                 with_tray_state(|state| {
-                    let _ = state.action_tx.send(TrayAction::CountdownTick);
+                    let _ = state.action_tx.send(TrayAction::TimerTick);
                 });
             }
             LRESULT(0)
@@ -375,14 +385,17 @@ fn handle_menu_command(cmd: usize) {
             CMD_QUICK_START => {
                 let _ = state.action_tx.send(TrayAction::QuickStartSession);
             }
-            CMD_END_SESSION => {
-                let _ = state.action_tx.send(TrayAction::RequestEndSession);
-            }
-            CMD_FORCE_END_SESSION => {
+            CMD_END_SESSION | CMD_FORCE_END_SESSION | CMD_CANCEL_COUNTDOWN => {
                 let _ = state.action_tx.send(TrayAction::ForceEndSession);
             }
-            CMD_CANCEL_COUNTDOWN => {
-                let _ = state.action_tx.send(TrayAction::CancelCountdown);
+            CMD_PAUSE_OR_RESUME => {
+                let _ = state.action_tx.send(TrayAction::PauseOrResumeFlow);
+            }
+            CMD_TAKE_BREAK => {
+                let _ = state.action_tx.send(TrayAction::StartBreak);
+            }
+            CMD_SHOW_TIMER => {
+                launch_ui_arg = Some(Some("--timer"));
             }
             CMD_TOGGLE_DRY_RUN => {
                 let _ = state.action_tx.send(TrayAction::ToggleDryRun);
@@ -478,42 +491,26 @@ fn show_context_menu(hwnd: HWND) {
 
         match snap.visual_mode {
             VisualMode::Idle => {
-                let label = format!("Start session (Pick windows)... ({})", snap.toggle_hotkey);
+                let label = format!("Start Flow (Pick windows)... ({})", snap.toggle_hotkey);
                 append_item(menu, CMD_START_SESSION, &label, MF_STRING);
-                append_item(menu, CMD_QUICK_START, "Quick start session", MF_STRING);
+                append_item(menu, CMD_QUICK_START, "Quick start Flow", MF_STRING);
             }
             VisualMode::Active => {
-                let label = if snap.cooldown_minutes == 0 {
-                    format!("End session (Stop blocker) ({})", snap.toggle_hotkey)
-                } else {
-                    format!(
-                        "Start {}m end countdown ({})",
-                        snap.cooldown_minutes, snap.toggle_hotkey
-                    )
-                };
-                append_item(menu, CMD_END_SESSION, &label, MF_STRING);
-                if snap.cooldown_minutes > 0 {
-                    append_item(
-                        menu,
-                        CMD_FORCE_END_SESSION,
-                        "Force stop blocker now",
-                        MF_STRING,
-                    );
-                }
+                let label = format!("Kill session (Remove all restrictions) ({})", snap.toggle_hotkey);
+                append_item(menu, CMD_FORCE_END_SESSION, &label, MF_STRING);
+                append_item(menu, CMD_PAUSE_OR_RESUME, "Pause Flow (Lift restrictions)", MF_STRING);
+                append_item(menu, CMD_TAKE_BREAK, "Take Break (Lift restrictions)", MF_STRING);
+                append_item(menu, CMD_SHOW_TIMER, "Show Flow Timer overlay", MF_STRING);
             }
-            VisualMode::Countdown => {
-                append_item(
-                    menu,
-                    CMD_FORCE_END_SESSION,
-                    "Force stop blocker now",
-                    MF_STRING,
-                );
-                append_item(
-                    menu,
-                    CMD_CANCEL_COUNTDOWN,
-                    "Keep Focus ON (cancel end timer)",
-                    MF_STRING,
-                );
+            VisualMode::Paused => {
+                append_item(menu, CMD_PAUSE_OR_RESUME, "Resume Flow", MF_STRING);
+                append_item(menu, CMD_FORCE_END_SESSION, "Kill session", MF_STRING);
+                append_item(menu, CMD_SHOW_TIMER, "Show Flow Timer overlay", MF_STRING);
+            }
+            VisualMode::Break => {
+                append_item(menu, CMD_START_SESSION, "Start next Flow...", MF_STRING);
+                append_item(menu, CMD_FORCE_END_SESSION, "End Break", MF_STRING);
+                append_item(menu, CMD_SHOW_TIMER, "Show Flow Timer overlay", MF_STRING);
             }
         }
 
@@ -548,7 +545,7 @@ fn show_context_menu(hwnd: HWND) {
             "Auto-start at logon",
             MF_STRING | if snap.autostart { MF_CHECKED } else { MF_UNCHECKED },
         );
-        append_item(menu, CMD_OPEN_SETTINGS, "Open Settings UI", MF_STRING);
+        append_item(menu, CMD_OPEN_SETTINGS, "Open SlotLock UI", MF_STRING);
         append_item(menu, CMD_OPEN_CONFIG_DIR, "Open config folder", MF_STRING);
         append_item(menu, CMD_RELOAD_CONFIG, "Reload config", MF_STRING);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -577,28 +574,31 @@ unsafe fn append_item(menu: HMENU, id: usize, label: &str, flags: windows::Win32
 
 fn format_status_line(snap: &TraySnapshot) -> String {
     let mode_tag = if snap.dry_run { " [Dry-run]" } else { "" };
-    if let Some(rem) = snap.countdown_remaining_secs {
-        format!(
-            "Ending in {:02}:{:02} — {}{}",
-            rem / 60,
-            rem % 60,
-            snap.active_profile_name,
-            mode_tag
-        )
-    } else if let Some(rem) = snap.pending_config_remaining_secs {
-        format!(
+    if let Some(rem) = snap.pending_config_remaining_secs {
+        return format!(
             "Applying change in {:02}:{:02} — {}{}",
             rem / 60,
             rem % 60,
             snap.active_profile_name,
             mode_tag
-        )
-    } else {
-        match snap.visual_mode {
-            VisualMode::Idle => format!("SlotLock — Idle ({}){}", snap.active_profile_name, mode_tag),
-            VisualMode::Active | VisualMode::Countdown => {
-                format!("SlotLock — Active ({}){}", snap.active_profile_name, mode_tag)
-            }
+        );
+    }
+    match snap.visual_mode {
+        VisualMode::Idle => format!("SlotLock — Idle ({}){}", snap.active_profile_name, mode_tag),
+        VisualMode::Active => {
+            let secs = snap.flow_remaining_secs.unwrap_or(snap.flow_elapsed_secs);
+            format!(
+                "Flow {:02}:{:02} — {}{}",
+                secs / 60,
+                secs % 60,
+                snap.active_profile_name,
+                mode_tag
+            )
+        }
+        VisualMode::Paused => format!("Flow Paused — {}{}", snap.active_profile_name, mode_tag),
+        VisualMode::Break => {
+            let secs = snap.flow_remaining_secs.unwrap_or(0);
+            format!("Break {:02}:{:02} — Restrictions off", secs / 60, secs % 60)
         }
     }
 }
@@ -607,7 +607,7 @@ fn select_icon(state: &TrayWindowState, snap: &TraySnapshot) -> HICON {
     match snap.visual_mode {
         VisualMode::Idle => state.icon_idle,
         VisualMode::Active => state.icon_active,
-        VisualMode::Countdown => state.icon_countdown,
+        VisualMode::Paused | VisualMode::Break => state.icon_countdown,
     }
 }
 
@@ -669,8 +669,8 @@ fn refresh_tray_visuals() {
 }
 
 fn sync_countdown_timer(state: &mut TrayWindowState, snap: &TraySnapshot) {
-    let need_timer =
-        snap.countdown_remaining_secs.is_some() || snap.pending_config_remaining_secs.is_some();
+    let need_timer = matches!(snap.visual_mode, VisualMode::Active | VisualMode::Break)
+        || snap.pending_config_remaining_secs.is_some();
     unsafe {
         if need_timer && !state.timer_running {
             SetTimer(Some(state.hwnd), TIMER_COUNTDOWN_ID, 1000, None);

@@ -27,10 +27,22 @@ pub struct SessionConfig {
     pub autostart: bool,
     #[serde(default = "default_true")]
     pub prompt_picker_on_start: bool,
+    #[serde(default = "default_flow_minutes")]
+    pub flow_minutes: u32,
+    #[serde(default = "default_break_minutes")]
+    pub break_minutes: u32,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_flow_minutes() -> u32 {
+    25
+}
+
+fn default_break_minutes() -> u32 {
+    5
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -72,6 +84,8 @@ impl Default for Config {
                 active_profile: "focus".to_string(),
                 autostart: false,
                 prompt_picker_on_start: true,
+                flow_minutes: 25,
+                break_minutes: 5,
             },
             always_allowed: vec![
                 "explorer.exe".to_string(),
@@ -79,6 +93,7 @@ impl Default for Config {
                 "SystemSettings.exe".to_string(),
                 "slotlock.exe".to_string(),
                 "slotlock-ui.exe".to_string(),
+                "Docker Desktop.exe".to_string(),
             ],
             free_apps: vec!["Spotify.exe".to_string(), "CalculatorApp.exe".to_string()],
             profiles: vec![
@@ -283,6 +298,18 @@ pub fn config_path(dir: &Path) -> PathBuf {
     dir.join("config.json")
 }
 
+pub fn load_existing(dir: &Path) -> Result<(Config, bool), String> {
+    let path = config_path(dir);
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+    let clean = raw.trim_start_matches('\u{feff}');
+    let had_bom = clean.len() != raw.len();
+    let cfg: Config = serde_json::from_str(clean)
+        .map_err(|e| format!("failed to parse {}: {}", path.display(), e))?;
+    cfg.validate()?;
+    Ok((cfg, had_bom))
+}
+
 pub fn load_or_init(dir: &Path) -> Result<(Config, bool), String> {
     fs::create_dir_all(dir)
         .map_err(|e| format!("failed to create data directory {}: {}", dir.display(), e))?;
@@ -292,12 +319,25 @@ pub fn load_or_init(dir: &Path) -> Result<(Config, bool), String> {
         save_atomic(dir, &cfg)?;
         return Ok((cfg, true));
     }
-    let raw = fs::read_to_string(&path)
-        .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
-    let cfg: Config = serde_json::from_str(&raw)
-        .map_err(|e| format!("failed to parse {}: {}", path.display(), e))?;
-    cfg.validate()?;
-    Ok((cfg, false))
+    match load_existing(dir) {
+        Ok((cfg, had_bom)) => {
+            if had_bom {
+                let _ = save_atomic(dir, &cfg);
+            }
+            Ok((cfg, false))
+        }
+        Err(_) => {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let backup = dir.join(format!("config.json.broken-{}.bak", ts));
+            let _ = fs::copy(&path, backup);
+            let cfg = Config::default();
+            save_atomic(dir, &cfg)?;
+            Ok((cfg, true))
+        }
+    }
 }
 
 pub fn save_atomic(dir: &Path, cfg: &Config) -> Result<(), String> {
@@ -404,5 +444,41 @@ mod tests {
             "antigravity ide.exe"
         );
         assert_eq!(normalize_exe_name("Explorer.EXE"), "explorer.exe");
+    }
+
+    #[test]
+    fn strips_utf8_bom_when_loading_config() {
+        let dir = unique_temp_dir("bom");
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.session.flow_minutes = 40;
+        let json = serde_json::to_string_pretty(&cfg).unwrap();
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(json.as_bytes());
+        fs::write(config_path(&dir), bytes).unwrap();
+
+        let (loaded, recovered) = load_or_init(&dir).expect("BOM config should load");
+        assert!(!recovered);
+        assert_eq!(loaded.session.flow_minutes, 40);
+
+        let rewritten = fs::read(config_path(&dir)).unwrap();
+        assert!(!rewritten.starts_with(&[0xEF, 0xBB, 0xBF]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovers_corrupted_config_instead_of_failing() {
+        let dir = unique_temp_dir("corrupt");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(config_path(&dir), "{ not valid json").unwrap();
+
+        let (loaded, recovered) = load_or_init(&dir).expect("corrupt config should recover");
+        assert!(recovered);
+        assert_eq!(loaded, Config::default());
+        assert!(fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains(".broken-")));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

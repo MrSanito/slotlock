@@ -3,8 +3,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::SYSTEMTIME;
+use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 
-const MAX_LOG_BYTES: u64 = 1_048_576; // 1 MB rotation limit per Build Plan §2.9
+const MAX_LOG_BYTES: u64 = 1_048_576; // 1 MB rotation limit
 
 static LOGGER: OnceLock<Mutex<LogWriter>> = OnceLock::new();
 
@@ -36,7 +38,7 @@ pub fn init(dir: &Path) {
 }
 
 /// Logs an event with timestamp, app name, and decision/message.
-/// Never pass window titles or URLs (privacy requirement PRD §8 / Build Plan §2.9).
+/// Never pass window titles or URLs (privacy requirement).
 pub fn info(event: &str, app: Option<&str>, detail: &str) {
     write_record("INFO", event, app, detail);
 }
@@ -76,7 +78,7 @@ pub fn install_panic_hook(dir: PathBuf) {
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_else(|| "unknown".to_string());
         error("panic", None, &format!("at={} msg={}", loc, msg));
-        // Clear persisted session state on panic so a restart never traps the user.
+        // Clear active session lock on panic so a crash never traps the user.
         let session_path = dir.join("session.json");
         let _ = fs::remove_file(session_path);
         prev(info);
@@ -102,13 +104,51 @@ pub fn format_utc_ts(epoch_secs: u64) -> String {
     )
 }
 
+#[allow(dead_code)]
 pub fn format_utc_date(epoch_secs: u64) -> String {
     let (year, month, day, _, _, _) = decompose_utc(epoch_secs);
     format!("{:04}-{:02}-{:02}", year, month, day)
 }
 
-/// Converts Unix epoch seconds to UTC `(year, month, day, hour, minute, second)`
-/// using Howard Hinnant's civil-from-days algorithm.
+/// Converts Unix epoch seconds to Windows local `(year, month, day, hour, minute, second)`.
+pub fn decompose_local(epoch_secs: u64) -> (i32, u32, u32, u32, u32, u32) {
+    let (y, m, d, h, min, s) = decompose_utc(epoch_secs);
+    let utc_st = SYSTEMTIME {
+        wYear: y.clamp(1601, 9999) as u16,
+        wMonth: m as u16,
+        wDayOfWeek: 0,
+        wDay: d as u16,
+        wHour: h as u16,
+        wMinute: min as u16,
+        wSecond: s as u16,
+        wMilliseconds: 0,
+    };
+    let mut local_st = SYSTEMTIME::default();
+    let ok = unsafe { SystemTimeToTzSpecificLocalTime(None, &utc_st, &mut local_st) };
+    if ok.is_ok() {
+        (
+            local_st.wYear as i32,
+            local_st.wMonth as u32,
+            local_st.wDay as u32,
+            local_st.wHour as u32,
+            local_st.wMinute as u32,
+            local_st.wSecond as u32,
+        )
+    } else {
+        (y as i32, m, d, h, min, s)
+    }
+}
+
+pub fn format_local_date(epoch_secs: u64) -> String {
+    let (y, m, d, _, _, _) = decompose_local(epoch_secs);
+    format!("{:04}-{:02}-{:02}", y, m, d)
+}
+
+pub fn local_hour(epoch_secs: u64) -> u32 {
+    decompose_local(epoch_secs).3
+}
+
+/// Converts Unix epoch seconds to UTC `(year, month, day, hour, minute, second)`.
 pub fn decompose_utc(epoch_secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     let days = (epoch_secs / 86_400) as i64;
     let rem = (epoch_secs % 86_400) as u32;
@@ -135,7 +175,6 @@ mod tests {
 
     #[test]
     fn formats_known_epoch_accurately() {
-        // 2026-11-29T00:00:00Z = 1795910400? Let's test Unix epoch 0 and 2024-02-29T12:34:56Z (1709210096)
         assert_eq!(format_utc_ts(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_utc_ts(1_709_210_096), "2024-02-29T12:34:56Z");
     }

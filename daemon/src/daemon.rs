@@ -1,19 +1,22 @@
 use crate::config::{
-    config_path, load_or_init, normalize_exe_name, save_atomic, Config,
+    config_path, load_existing, normalize_exe_name, save_atomic, Config,
 };
 use crate::engine::{
-    decide_with_overrides, plan_sweep_with_preferences, AppRef, Decision, LiveState, Reason,
-    SlotStickyTracker,
+    decide_with_overrides, is_protected_system_or_devtool, plan_sweep_with_preferences, AppRef,
+    Decision, LiveState, Reason, SlotStickyTracker,
 };
-use crate::log::{self, unix_seconds_now};
+use crate::log::{self, format_local_date, local_hour, unix_seconds_now};
 use crate::pipe::{
-    ActiveSlotStatus, DaemonStatePayload, PipeCommand, PipeRequest, PipeResponse,
+    ActiveSlotStatus, CompletedFlowApp, CompletedFlowSummary, DaemonStatePayload, PipeCommand,
+    PipeRequest, PipeResponse,
 };
 use crate::session::{save_session, PendingConfigChange, SessionState};
-use crate::stats::{self, StatEvent};
+use crate::stats::{
+    self, ActiveFlowCheckpoint, LedgerKind, LedgerRecord, LEDGER_SCHEMA_VERSION,
+};
 use crate::tray::{ProfileEntry, TrayAction, TrayBridge, TraySnapshot, VisualMode};
 use crate::win;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -73,6 +76,9 @@ pub struct DaemonRuntime {
     pending_splash: HashSet<isize>,
     waited_brave_hwnds: HashSet<isize>,
     session_temp_free_apps: Vec<String>,
+    session_used_apps: BTreeMap<String, CompletedFlowApp>,
+    session_blocks_count: u64,
+    last_completed_summary: Option<CompletedFlowSummary>,
 }
 
 impl DaemonRuntime {
@@ -100,6 +106,9 @@ impl DaemonRuntime {
             pending_splash: HashSet::new(),
             waited_brave_hwnds: HashSet::new(),
             session_temp_free_apps: Vec::new(),
+            session_used_apps: BTreeMap::new(),
+            session_blocks_count: 0,
+            last_completed_summary: None,
         }
     }
 
@@ -115,20 +124,18 @@ impl DaemonRuntime {
 
     pub fn build_snapshot(&self) -> TraySnapshot {
         let now_unix = unix_seconds_now();
-        let countdown_remaining_secs = self.session.countdown_remaining_secs(now_unix);
+        let flow_remaining_secs = self.session.remaining_secs(now_unix);
+        let flow_elapsed_secs = self.session.elapsed_secs(now_unix);
         let pending_config_remaining_secs = self
             .pending_config
             .as_ref()
             .map(|p| p.apply_at.saturating_sub(now_unix));
 
-        let visual_mode = if countdown_remaining_secs.is_some()
-            || pending_config_remaining_secs.is_some()
-        {
-            VisualMode::Countdown
-        } else if self.session.is_enforcing() {
-            VisualMode::Active
-        } else {
-            VisualMode::Idle
+        let visual_mode = match self.session {
+            SessionState::FlowRunning { .. } => VisualMode::Active,
+            SessionState::FlowPaused { .. } => VisualMode::Paused,
+            SessionState::BreakRunning { .. } => VisualMode::Break,
+            SessionState::Idle { .. } => VisualMode::Idle,
         };
 
         let active_profile = self.config.active_profile();
@@ -147,9 +154,9 @@ impl DaemonRuntime {
                     name: p.name.clone(),
                 })
                 .collect(),
-            countdown_remaining_secs,
+            flow_remaining_secs,
+            flow_elapsed_secs,
             pending_config_remaining_secs,
-            cooldown_minutes: self.config.session.cooldown_minutes,
             dry_run: self.config.enforcement.dry_run,
             autostart: win::is_autostart_enabled(),
             toggle_hotkey: self.config.hotkeys.toggle_session.clone(),
@@ -228,21 +235,30 @@ impl DaemonRuntime {
 
     fn handle_tray_action(&mut self, action: TrayAction) -> bool {
         match action {
-            TrayAction::ToggleSession => {
-                if self.session.is_enforcing() {
-                    self.request_end_session();
-                } else if self.config.session.prompt_picker_on_start && self.tray.open_picker() {
-                    // Picker UI launched; user will confirm windows and send StartSession over pipe.
-                } else {
-                    self.start_session();
+            TrayAction::ToggleSession => match self.session {
+                SessionState::FlowRunning { .. }
+                | SessionState::FlowPaused { .. }
+                | SessionState::BreakRunning { .. } => self.kill_session_and_lift_restrictions(),
+                SessionState::Idle { .. } => {
+                    if self.config.session.prompt_picker_on_start && self.tray.open_picker() {
+                        // Picker UI launched; user will confirm windows and start Flow.
+                    } else {
+                        self.start_session();
+                        let _ = self.tray.open_timer_widget();
+                    }
                 }
+            },
+            TrayAction::QuickStartSession => {
+                self.start_session();
+                let _ = self.tray.open_timer_widget();
             }
-            TrayAction::QuickStartSession => self.start_session(),
-            TrayAction::RequestEndSession => self.request_end_session(),
-            TrayAction::ForceEndSession => self.force_end_session(),
-            TrayAction::CancelCountdown => {
-                let _ = self.cancel_countdown();
-            }
+            TrayAction::PauseOrResumeFlow => match self.session {
+                SessionState::FlowRunning { .. } => self.pause_flow(),
+                SessionState::FlowPaused { .. } => self.resume_flow(),
+                _ => {}
+            },
+            TrayAction::StartBreak => self.start_break(None),
+            TrayAction::ForceEndSession => self.kill_session_and_lift_restrictions(),
             TrayAction::SwitchProfile(id) => {
                 let _ = self.switch_profile(&id);
             }
@@ -256,8 +272,9 @@ impl DaemonRuntime {
                 let _ = self.set_autostart(target);
             }
             TrayAction::ReloadConfig => self.reload_config_if_modified(),
-            TrayAction::CountdownTick => self.handle_countdown_tick(),
+            TrayAction::TimerTick => self.handle_timer_tick(),
             TrayAction::Quit => {
+                self.kill_session_and_lift_restrictions();
                 log::info("daemon_quit", None, "tray quit");
                 return false;
             }
@@ -313,13 +330,41 @@ impl DaemonRuntime {
             PipeRequest::ListOpenWindows => PipeResponse::OpenWindows {
                 windows: win::list_open_windows(),
             },
-            PipeRequest::GetStats => {
-                let summary = stats::summarize(&self.data_dir, self.session.started_at());
-                PipeResponse::Stats { summary }
+            PipeRequest::QueryStats {
+                granularity,
+                offset,
+            } => {
+                let live_flow = match &self.session {
+                    SessionState::FlowRunning {
+                        started_at,
+                        profile_id,
+                        ..
+                    }
+                    | SessionState::FlowPaused {
+                        started_at,
+                        profile_id,
+                        ..
+                    } => Some((
+                        *started_at,
+                        self.session.elapsed_secs(unix_seconds_now()),
+                        profile_id.clone(),
+                    )),
+                    _ => None,
+                };
+                let summary =
+                    stats::query_period(&self.data_dir, &granularity, offset, live_flow);
+                PipeResponse::PeriodStats { summary }
             }
+            PipeRequest::ExportBackup => match stats::export_history_files(&self.data_dir) {
+                Ok((csv_path, json_path)) => PipeResponse::Backup {
+                    csv_path,
+                    json_path,
+                },
+                Err(e) => PipeResponse::Error { message: e },
+            },
             PipeRequest::ToggleSession => {
                 if self.session.is_enforcing() {
-                    self.request_end_session();
+                    self.kill_session_and_lift_restrictions();
                 } else {
                     self.start_session();
                 }
@@ -331,25 +376,49 @@ impl DaemonRuntime {
                 profile_id,
                 keep_hwnds,
                 allow_apps_once,
+                flow_minutes,
             } => {
-                self.start_session_with_preferences(profile_id, keep_hwnds, allow_apps_once);
+                self.start_session_with_preferences(
+                    profile_id,
+                    keep_hwnds,
+                    allow_apps_once,
+                    flow_minutes,
+                );
                 PipeResponse::State {
                     state: self.build_state_payload(),
                 }
             }
-            PipeRequest::EndSession => {
-                self.request_end_session();
+            PipeRequest::PauseFlow => {
+                self.pause_flow();
                 PipeResponse::State {
                     state: self.build_state_payload(),
                 }
             }
-            PipeRequest::ForceEndSession => {
-                self.force_end_session();
+            PipeRequest::ResumeFlow => {
+                self.resume_flow();
                 PipeResponse::State {
                     state: self.build_state_payload(),
                 }
             }
-            PipeRequest::CancelCountdown => match self.cancel_countdown() {
+            PipeRequest::ResetFlow => {
+                self.reset_flow();
+                PipeResponse::State {
+                    state: self.build_state_payload(),
+                }
+            }
+            PipeRequest::StartBreak { break_minutes } => {
+                self.start_break(break_minutes);
+                PipeResponse::State {
+                    state: self.build_state_payload(),
+                }
+            }
+            PipeRequest::SkipBreak | PipeRequest::EndSession | PipeRequest::ForceEndSession => {
+                self.kill_session_and_lift_restrictions();
+                PipeResponse::State {
+                    state: self.build_state_payload(),
+                }
+            }
+            PipeRequest::CancelCountdown => match self.cancel_pending_config() {
                 Ok(msg) => PipeResponse::Result {
                     ok: true,
                     cooldown_started: Some(false),
@@ -429,16 +498,12 @@ impl DaemonRuntime {
             })
             .unwrap_or_default();
 
-        let mode = match self.session {
-            SessionState::Idle => "idle",
-            SessionState::Active { .. } => "active",
-            SessionState::EndingCountdown { .. } => "ending_countdown",
-        }
-        .to_string();
+        let mode = self.session.phase_name().to_string();
 
         DaemonStatePayload {
             session_active: self.session.is_enforcing(),
-            mode,
+            mode: mode.clone(),
+            flow_phase: mode,
             profile_id: self.config.session.active_profile.clone(),
             profile_name: profile
                 .map(|p| p.name)
@@ -446,7 +511,16 @@ impl DaemonRuntime {
             max_tabs,
             max_windows,
             cooldown_minutes: self.config.session.cooldown_minutes,
-            countdown_remaining_secs: self.session.countdown_remaining_secs(now_unix),
+            flow_minutes: self.config.session.flow_minutes,
+            break_minutes: self.config.session.break_minutes,
+            flow_remaining_secs: self.session.remaining_secs(now_unix),
+            flow_elapsed_secs: self.session.elapsed_secs(now_unix),
+            flow_planned_secs: self.session.planned_secs(),
+            flow_cycle_count: self.session.flow_cycle_count(),
+            countdown_remaining_secs: self
+                .pending_config
+                .as_ref()
+                .map(|p| p.apply_at.saturating_sub(now_unix)),
             pending_config_remaining_secs: self
                 .pending_config
                 .as_ref()
@@ -454,11 +528,71 @@ impl DaemonRuntime {
             dry_run: self.config.enforcement.dry_run,
             autostart: win::is_autostart_enabled(),
             active_slots,
+            last_completed_summary: self.last_completed_summary.clone(),
+        }
+    }
+
+    fn is_shell_noise_exe(norm: &str) -> bool {
+        matches!(
+            norm,
+            "explorer.exe"
+                | "taskmgr.exe"
+                | "systemsettings.exe"
+                | "applicationframehost.exe"
+                | "searchhost.exe"
+                | "startmenuexperiencehost.exe"
+                | "shellhost.exe"
+                | "textinputhost.exe"
+                | "shellexperiencehost.exe"
+                | "lockapp.exe"
+                | "slotlock.exe"
+                | "slotlock-ui.exe"
+                | "msedgewebview2.exe"
+        )
+    }
+
+    fn record_allowed_window_app(&mut self, exe_name: &str, exe_path: Option<&str>) {
+        let norm = normalize_exe_name(exe_name);
+        if norm.is_empty() || Self::is_shell_noise_exe(&norm) {
+            return;
+        }
+        self.session_used_apps
+            .entry(norm)
+            .or_insert_with(|| CompletedFlowApp {
+                exe_name: exe_name.to_string(),
+                exe_path: exe_path.unwrap_or_default().to_string(),
+            });
+    }
+
+    fn record_productive_windows(&mut self) {
+        if !matches!(
+            self.session,
+            SessionState::FlowRunning { .. } | SessionState::FlowPaused { .. }
+        ) {
+            return;
+        }
+        let windows = win::enumerate_windows();
+        let live = LiveState::from_windows(&windows);
+        let now_ms = self.now_ms();
+        for w in &windows {
+            let dec = decide_with_overrides(
+                &self.config,
+                true,
+                &live,
+                Some(&self.sticky),
+                now_ms,
+                &w.app,
+                Some(w.hwnd),
+                &self.session_temp_free_apps,
+            );
+            if matches!(dec, Decision::Allow) {
+                self.record_allowed_window_app(&w.app.name, w.app.path.as_deref());
+            }
         }
     }
 
     fn start_session(&mut self) {
-        self.start_session_with_preferences(None, Vec::new(), Vec::new());
+        self.start_session_with_preferences(None, Vec::new(), Vec::new(), None);
     }
 
     fn start_session_with_preferences(
@@ -466,6 +600,7 @@ impl DaemonRuntime {
         requested_profile: Option<String>,
         keep_hwnds: Vec<isize>,
         allow_apps_once: Vec<String>,
+        requested_flow_minutes: Option<u32>,
     ) {
         if self.session.is_enforcing() {
             return;
@@ -480,153 +615,419 @@ impl DaemonRuntime {
             }
         }
         self.session_temp_free_apps = allow_apps_once;
+        self.session_used_apps.clear();
+        self.session_blocks_count = 0;
+        self.last_completed_summary = None;
 
         let now = unix_seconds_now();
         let pid = self.config.session.active_profile.clone();
-        self.session = SessionState::Active {
-            started_at: now,
+        let mins = requested_flow_minutes.unwrap_or(self.config.session.flow_minutes);
+        let planned_secs = (mins as u64) * 60;
+        let ends_at = if planned_secs > 0 { now + planned_secs } else { 0 };
+        let cycle = self.session.flow_cycle_count();
+        let flow_id = format!("flow_{}_{}", now, std::process::id());
+
+        self.session = SessionState::FlowRunning {
+            flow_id: flow_id.clone(),
             profile_id: pid.clone(),
+            started_at: now,
+            last_resumed_at: now,
+            ends_at,
+            planned_secs,
+            accumulated_secs: 0,
+            flow_cycle_count: cycle,
         };
         self.sticky.clear();
         save_session(&self.data_dir, &self.session, now);
-        stats::append_event(
+        stats::save_active_checkpoint(
             &self.data_dir,
-            &StatEvent::SessionStart {
-                ts: now,
+            &ActiveFlowCheckpoint {
+                flow_id,
                 profile_id: pid.clone(),
+                started_at: now,
+                planned_secs,
+                elapsed_secs: 0,
+                local_date: format_local_date(now),
+                local_hour: local_hour(now),
             },
         );
-        log::info("session_start", None, &format!("profile={}", pid));
+        log::info(
+            "flow_start",
+            None,
+            &format!("profile={} mins={}", pid, mins),
+        );
 
         if let Some(profile) = self.config.active_profile() {
             let slots_desc: Vec<String> = profile.slots.iter().map(|s| s.name.clone()).collect();
             if self.config.enforcement.toast {
                 self.tray.notify(
-                    format!("Focus session on ({})", profile.name),
-                    format!("Slots: {}", slots_desc.join(", ")),
+                    format!("Flow started ({})", profile.name),
+                    format!("{}m · Slots: {}", mins, slots_desc.join(", ")),
                     false,
                 );
             }
         }
         self.refresh_tray();
         self.run_sweep_with_preferences(true, &keep_hwnds);
+        self.record_productive_windows();
     }
 
-    fn request_end_session(&mut self) {
-        let SessionState::Active {
-            started_at,
+    fn pause_flow(&mut self) {
+        let now = unix_seconds_now();
+        let SessionState::FlowRunning {
+            flow_id,
             profile_id,
+            started_at,
+            last_resumed_at,
+            ends_at,
+            planned_secs,
+            accumulated_secs,
+            flow_cycle_count,
         } = self.session.clone()
         else {
             return;
         };
 
-        let now = unix_seconds_now();
-        let cooldown = self.config.session.cooldown_minutes;
-        if cooldown == 0 {
-            self.finish_session(profile_id, true, now);
-            return;
-        }
-
-        let ends_at = now + (cooldown as u64) * 60;
-        self.session = SessionState::EndingCountdown {
-            started_at,
-            profile_id: profile_id.clone(),
-            ends_at,
+        let total_elapsed = accumulated_secs.saturating_add(now.saturating_sub(last_resumed_at));
+        let remaining_secs = if ends_at > 0 {
+            ends_at.saturating_sub(now)
+        } else {
+            0
         };
+        self.session = SessionState::FlowPaused {
+            flow_id: flow_id.clone(),
+            profile_id: profile_id.clone(),
+            started_at,
+            remaining_secs,
+            planned_secs,
+            accumulated_secs: total_elapsed,
+            flow_cycle_count,
+        };
+        // Lift enforcement while paused
+        self.scheduled.clear();
+        self.in_flight_close.clear();
         save_session(&self.data_dir, &self.session, now);
-        stats::append_event(
+        stats::save_active_checkpoint(
             &self.data_dir,
-            &StatEvent::EarlyExitStarted {
-                ts: now,
-                profile_id: profile_id.clone(),
-                cooldown_minutes: cooldown,
+            &ActiveFlowCheckpoint {
+                flow_id,
+                profile_id,
+                started_at,
+                planned_secs,
+                elapsed_secs: total_elapsed,
+                local_date: format_local_date(started_at),
+                local_hour: local_hour(started_at),
             },
         );
-        log::info(
-            "early_exit_countdown",
-            None,
-            &format!("profile={} cooldown_min={}", profile_id, cooldown),
-        );
-        self.tray.notify(
-            "End session cooldown started",
-            format!("Session ends in {} minute(s). Cancel anytime from tray.", cooldown),
-            false,
-        );
+        log::info("flow_paused", None, &format!("elapsed={}s", total_elapsed));
         self.refresh_tray();
     }
 
-    fn force_end_session(&mut self) {
-        let profile_id = match &self.session {
-            SessionState::Idle => return,
-            SessionState::Active { profile_id, .. }
-            | SessionState::EndingCountdown { profile_id, .. } => profile_id.clone(),
+    fn resume_flow(&mut self) {
+        let now = unix_seconds_now();
+        let SessionState::FlowPaused {
+            flow_id,
+            profile_id,
+            started_at,
+            remaining_secs,
+            planned_secs,
+            accumulated_secs,
+            flow_cycle_count,
+        } = self.session.clone()
+        else {
+            return;
         };
-        self.finish_session(profile_id, true, unix_seconds_now());
+
+        let ends_at = if remaining_secs > 0 {
+            now + remaining_secs
+        } else {
+            0
+        };
+        self.session = SessionState::FlowRunning {
+            flow_id,
+            profile_id,
+            started_at,
+            last_resumed_at: now,
+            ends_at,
+            planned_secs,
+            accumulated_secs,
+            flow_cycle_count,
+        };
+        save_session(&self.data_dir, &self.session, now);
+        log::info("flow_resumed", None, &format!("remaining={}s", remaining_secs));
+        self.refresh_tray();
+        self.run_sweep(true);
     }
 
-    fn finish_session(&mut self, profile_id: String, early_exit: bool, now: u64) {
-        self.session = SessionState::Idle;
+    fn reset_flow(&mut self) {
+        let now = unix_seconds_now();
+        match self.session.clone() {
+            SessionState::FlowRunning {
+                profile_id,
+                planned_secs,
+                flow_cycle_count,
+                ..
+            }
+            | SessionState::FlowPaused {
+                profile_id,
+                planned_secs,
+                flow_cycle_count,
+                ..
+            } => {
+                let ends_at = if planned_secs > 0 { now + planned_secs } else { 0 };
+                let flow_id = format!("flow_{}_{}", now, std::process::id());
+                self.session = SessionState::FlowRunning {
+                    flow_id: flow_id.clone(),
+                    profile_id: profile_id.clone(),
+                    started_at: now,
+                    last_resumed_at: now,
+                    ends_at,
+                    planned_secs,
+                    accumulated_secs: 0,
+                    flow_cycle_count,
+                };
+                save_session(&self.data_dir, &self.session, now);
+                stats::save_active_checkpoint(
+                    &self.data_dir,
+                    &ActiveFlowCheckpoint {
+                        flow_id,
+                        profile_id,
+                        started_at: now,
+                        planned_secs,
+                        elapsed_secs: 0,
+                        local_date: format_local_date(now),
+                        local_hour: local_hour(now),
+                    },
+                );
+                log::info("flow_reset", None, "reset active flow timer");
+                self.refresh_tray();
+            }
+            _ => {}
+        }
+    }
+
+    fn start_break(&mut self, requested_break_minutes: Option<u32>) {
+        let now = unix_seconds_now();
+        // Record any running/paused flow elapsed time first, then lift all restrictions.
+        let (cycle, pid) = self.finalize_active_flow_to_ledger(now, false);
+        let mins = requested_break_minutes.unwrap_or(self.config.session.break_minutes);
+        if mins == 0 {
+            self.kill_session_and_lift_restrictions();
+            return;
+        }
+        let planned_secs = (mins as u64) * 60;
+        self.scheduled.clear();
+        self.in_flight_close.clear();
+        self.pending_splash.clear();
+        self.waited_brave_hwnds.clear();
+        self.sticky.clear();
+        self.session_temp_free_apps.clear();
+
+        self.session = SessionState::BreakRunning {
+            break_id: format!("break_{}_{}", now, std::process::id()),
+            profile_id: pid,
+            started_at: now,
+            ends_at: now + planned_secs,
+            planned_secs,
+            flow_cycle_count: cycle,
+        };
+        save_session(&self.data_dir, &self.session, now);
+        log::info("break_start", None, &format!("mins={}", mins));
+        if self.config.enforcement.toast {
+            self.tray.notify(
+                "Break started",
+                format!("{} minute break — all app restrictions lifted.", mins),
+                false,
+            );
+        }
+        self.refresh_tray();
+    }
+
+    fn finalize_active_flow_to_ledger(&mut self, now: u64, completed: bool) -> (u32, String) {
+        self.record_productive_windows();
+        stats::clear_active_checkpoint(&self.data_dir);
+        match self.session.clone() {
+            SessionState::FlowRunning {
+                flow_id,
+                profile_id,
+                started_at,
+                last_resumed_at,
+                planned_secs,
+                accumulated_secs,
+                flow_cycle_count,
+                ..
+            } => {
+                let elapsed = accumulated_secs.saturating_add(now.saturating_sub(last_resumed_at));
+                if completed || elapsed >= 10 {
+                    stats::append_ledger_record(
+                        &self.data_dir,
+                        &LedgerRecord {
+                            schema_version: LEDGER_SCHEMA_VERSION,
+                            id: flow_id.clone(),
+                            kind: LedgerKind::Flow,
+                            started_at,
+                            ended_at: now,
+                            duration_secs: elapsed,
+                            planned_secs,
+                            completed,
+                            profile_id: profile_id.clone(),
+                            local_date: format_local_date(started_at),
+                            local_hour: local_hour(started_at),
+                            app: String::new(),
+                            reason: String::new(),
+                        },
+                    );
+                }
+                let profile_name = self
+                    .config
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == profile_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| profile_id.clone());
+                self.last_completed_summary = Some(CompletedFlowSummary {
+                    flow_id,
+                    profile_id: profile_id.clone(),
+                    profile_name,
+                    started_at,
+                    ended_at: now,
+                    duration_secs: elapsed,
+                    planned_secs,
+                    completed,
+                    apps_used: self.session_used_apps.values().cloned().collect(),
+                    blocks_count: self.session_blocks_count,
+                });
+                let next_cycle = if completed {
+                    (flow_cycle_count + 1) % 4
+                } else {
+                    flow_cycle_count
+                };
+                (next_cycle, profile_id)
+            }
+            SessionState::FlowPaused {
+                flow_id,
+                profile_id,
+                started_at,
+                planned_secs,
+                accumulated_secs,
+                flow_cycle_count,
+                ..
+            } => {
+                if accumulated_secs >= 10 {
+                    stats::append_ledger_record(
+                        &self.data_dir,
+                        &LedgerRecord {
+                            schema_version: LEDGER_SCHEMA_VERSION,
+                            id: flow_id.clone(),
+                            kind: LedgerKind::Flow,
+                            started_at,
+                            ended_at: now,
+                            duration_secs: accumulated_secs,
+                            planned_secs,
+                            completed,
+                            profile_id: profile_id.clone(),
+                            local_date: format_local_date(started_at),
+                            local_hour: local_hour(started_at),
+                            app: String::new(),
+                            reason: String::new(),
+                        },
+                    );
+                }
+                let profile_name = self
+                    .config
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == profile_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| profile_id.clone());
+                self.last_completed_summary = Some(CompletedFlowSummary {
+                    flow_id,
+                    profile_id: profile_id.clone(),
+                    profile_name,
+                    started_at,
+                    ended_at: now,
+                    duration_secs: accumulated_secs,
+                    planned_secs,
+                    completed,
+                    apps_used: self.session_used_apps.values().cloned().collect(),
+                    blocks_count: self.session_blocks_count,
+                });
+                (flow_cycle_count, profile_id)
+            }
+            SessionState::BreakRunning {
+                break_id,
+                profile_id,
+                started_at,
+                planned_secs,
+                flow_cycle_count,
+                ..
+            } => {
+                let elapsed = now.saturating_sub(started_at);
+                if completed || elapsed >= 10 {
+                    stats::append_ledger_record(
+                        &self.data_dir,
+                        &LedgerRecord {
+                            schema_version: LEDGER_SCHEMA_VERSION,
+                            id: break_id,
+                            kind: LedgerKind::Break,
+                            started_at,
+                            ended_at: now,
+                            duration_secs: elapsed,
+                            planned_secs,
+                            completed,
+                            profile_id: profile_id.clone(),
+                            local_date: format_local_date(started_at),
+                            local_hour: local_hour(started_at),
+                            app: String::new(),
+                            reason: String::new(),
+                        },
+                    );
+                }
+                (flow_cycle_count, profile_id)
+            }
+            SessionState::Idle { flow_cycle_count } => {
+                (flow_cycle_count, self.config.session.active_profile.clone())
+            }
+        }
+    }
+
+    fn kill_session_and_lift_restrictions(&mut self) {
+        let now = unix_seconds_now();
+        let was_idle = matches!(self.session, SessionState::Idle { .. });
+        let (cycle, pid) = self.finalize_active_flow_to_ledger(now, false);
+
+        self.session = SessionState::Idle {
+            flow_cycle_count: cycle,
+        };
         self.pending_config = None;
         self.sticky.clear();
         self.scheduled.clear();
         self.in_flight_close.clear();
+        self.pending_splash.clear();
+        self.waited_brave_hwnds.clear();
         self.session_temp_free_apps.clear();
         save_session(&self.data_dir, &self.session, now);
-        stats::append_event(
-            &self.data_dir,
-            &StatEvent::SessionEnd {
-                ts: now,
-                profile_id: profile_id.clone(),
-                early_exit,
-            },
-        );
-        log::info(
-            "session_end",
-            None,
-            &format!("profile={} early_exit={}", profile_id, early_exit),
-        );
-        self.tray.notify("Focus session ended", "All slot limits are paused.", false);
+
+        if !was_idle {
+            log::info("session_killed", None, &format!("profile={} restrictions_removed=true", pid));
+            if self.config.enforcement.toast {
+                self.tray.notify(
+                    "Session ended",
+                    "All app restrictions removed.",
+                    false,
+                );
+            }
+        }
         self.refresh_tray();
     }
 
-    fn cancel_countdown(&mut self) -> Result<String, String> {
-        let now = unix_seconds_now();
-        let mut cancelled = false;
-
-        if let SessionState::EndingCountdown {
-            started_at,
-            profile_id,
-            ..
-        } = self.session.clone()
-        {
-            self.session = SessionState::Active {
-                started_at,
-                profile_id: profile_id.clone(),
-            };
-            save_session(&self.data_dir, &self.session, now);
-            stats::append_event(
-                &self.data_dir,
-                &StatEvent::EarlyExitCancelled {
-                    ts: now,
-                    profile_id,
-                },
-            );
-            log::info("early_exit_cancelled", None, "restored active session");
-            cancelled = true;
-        }
-
+    fn cancel_pending_config(&mut self) -> Result<String, String> {
         if self.pending_config.take().is_some() {
             log::info("pending_config_cancelled", None, "cancelled");
-            cancelled = true;
-        }
-
-        self.refresh_tray();
-        if cancelled {
-            self.tray.notify("Countdown cancelled", "Focus session remains active.", false);
-            Ok("Countdown cancelled".to_string())
+            self.refresh_tray();
+            Ok("Pending rule change cancelled".to_string())
         } else {
-            Err("No active countdown to cancel".to_string())
+            Err("No pending countdown".to_string())
         }
     }
 
@@ -643,9 +1044,10 @@ impl DaemonRuntime {
 
         let now = unix_seconds_now();
         match &mut self.session {
-            SessionState::Idle => {}
-            SessionState::Active { profile_id: p, .. }
-            | SessionState::EndingCountdown { profile_id: p, .. } => {
+            SessionState::Idle { .. } => {}
+            SessionState::FlowRunning { profile_id: p, .. }
+            | SessionState::FlowPaused { profile_id: p, .. }
+            | SessionState::BreakRunning { profile_id: p, .. } => {
                 *p = profile_id.to_string();
                 save_session(&self.data_dir, &self.session, now);
             }
@@ -733,7 +1135,7 @@ impl DaemonRuntime {
             return;
         }
         self.config_mtime = Some(mtime);
-        match load_or_init(&self.data_dir) {
+        match load_existing(&self.data_dir) {
             Ok((loaded, _)) => {
                 if loaded != self.config {
                     match self.apply_or_queue_config(loaded) {
@@ -761,21 +1163,110 @@ impl DaemonRuntime {
         Ok(())
     }
 
-    fn handle_countdown_tick(&mut self) {
+    fn handle_timer_tick(&mut self) {
         let now = unix_seconds_now();
         let mut changed = false;
 
-        if let SessionState::EndingCountdown {
-            profile_id,
-            ends_at,
-            ..
-        } = self.session.clone()
-        {
-            if now >= ends_at {
-                self.finish_session(profile_id, true, now);
-                return;
+        match self.session.clone() {
+            SessionState::FlowRunning {
+                flow_id,
+                profile_id,
+                started_at,
+                last_resumed_at,
+                ends_at,
+                planned_secs,
+                accumulated_secs,
+                ..
+            } => {
+                if ends_at > 0 && now >= ends_at {
+                    let (next_cycle, pid) = self.finalize_active_flow_to_ledger(now, true);
+                    log::info("flow_completed", None, &format!("profile={} cycle={}", pid, next_cycle));
+                    // Lift all restrictions and enter break (or idle if break_minutes == 0)
+                    self.scheduled.clear();
+                    self.in_flight_close.clear();
+                    self.pending_splash.clear();
+                    self.waited_brave_hwnds.clear();
+                    self.sticky.clear();
+                    self.session_temp_free_apps.clear();
+
+                    if self.config.session.break_minutes > 0 {
+                        let b_secs = (self.config.session.break_minutes as u64) * 60;
+                        self.session = SessionState::BreakRunning {
+                            break_id: format!("break_{}_{}", now, std::process::id()),
+                            profile_id: pid,
+                            started_at: now,
+                            ends_at: now + b_secs,
+                            planned_secs: b_secs,
+                            flow_cycle_count: next_cycle,
+                        };
+                        if self.config.enforcement.toast {
+                            self.tray.notify(
+                                "Flow complete!",
+                                format!(
+                                    "{}m break started — all app restrictions lifted.",
+                                    self.config.session.break_minutes
+                                ),
+                                false,
+                            );
+                        }
+                    } else {
+                        self.session = SessionState::Idle {
+                            flow_cycle_count: next_cycle,
+                        };
+                        if self.config.enforcement.toast {
+                            self.tray.notify(
+                                "Flow complete!",
+                                "Session finished — all app restrictions removed.",
+                                false,
+                            );
+                        }
+                    }
+                    save_session(&self.data_dir, &self.session, now);
+                    self.refresh_tray();
+                    return;
+                }
+
+                // Periodic 30-second checkpoint so power loss/crash never loses focused minutes
+                let elapsed = accumulated_secs.saturating_add(now.saturating_sub(last_resumed_at));
+                if elapsed > 0 && elapsed % 15 == 0 {
+                    self.record_productive_windows();
+                }
+                if elapsed > 0 && elapsed % 30 == 0 {
+                    stats::save_active_checkpoint(
+                        &self.data_dir,
+                        &ActiveFlowCheckpoint {
+                            flow_id,
+                            profile_id,
+                            started_at,
+                            planned_secs,
+                            elapsed_secs: elapsed,
+                            local_date: format_local_date(started_at),
+                            local_hour: local_hour(started_at),
+                        },
+                    );
+                }
+                changed = true;
             }
-            changed = true;
+            SessionState::BreakRunning { ends_at, .. } => {
+                if now >= ends_at {
+                    let (cycle, _) = self.finalize_active_flow_to_ledger(now, true);
+                    self.session = SessionState::Idle {
+                        flow_cycle_count: cycle,
+                    };
+                    save_session(&self.data_dir, &self.session, now);
+                    if self.config.enforcement.toast {
+                        self.tray.notify(
+                            "Break finished",
+                            "Ready to start your next Flow.",
+                            false,
+                        );
+                    }
+                    self.refresh_tray();
+                    return;
+                }
+                changed = true;
+            }
+            _ => {}
         }
 
         if let Some(pending) = self.pending_config.clone() {
@@ -860,7 +1351,7 @@ impl DaemonRuntime {
 
         let app = AppRef {
             name: exe_name.clone(),
-            path: Some(exe_path),
+            path: Some(exe_path.clone()),
         };
         match decide_with_overrides(
             &self.config,
@@ -873,6 +1364,7 @@ impl DaemonRuntime {
             &self.session_temp_free_apps,
         ) {
             Decision::Allow => {
+                self.record_allowed_window_app(&exe_name, Some(&exe_path));
                 if let Some(profile) = self.config.active_profile() {
                     self.sticky.sync_live(profile, &live, now_ms);
                 }
@@ -900,7 +1392,9 @@ impl DaemonRuntime {
     }
 
     fn enforce_denial(&mut self, hwnd_raw: isize, app_name: &str, reason: &Reason) {
-        if is_always_allowed(&self.config, app_name) {
+        if !self.session.is_enforcing()
+            || is_protected_from_kill(&self.config, &self.session_temp_free_apps, app_name)
+        {
             return;
         }
         let profile_name = self
@@ -910,11 +1404,22 @@ impl DaemonRuntime {
             .unwrap_or("Focus");
         let desc = reason.describe(app_name, profile_name);
         let now = unix_seconds_now();
+        self.session_blocks_count = self.session_blocks_count.saturating_add(1);
 
-        stats::append_event(
+        stats::append_ledger_record(
             &self.data_dir,
-            &StatEvent::Block {
-                ts: now,
+            &LedgerRecord {
+                schema_version: LEDGER_SCHEMA_VERSION,
+                id: format!("blk_{}_{}", now, hwnd_raw),
+                kind: LedgerKind::Block,
+                started_at: now,
+                ended_at: now,
+                duration_secs: 0,
+                planned_secs: 0,
+                completed: false,
+                profile_id: self.config.session.active_profile.clone(),
+                local_date: format_local_date(now),
+                local_hour: local_hour(now),
                 app: app_name.to_string(),
                 reason: reason.code().to_string(),
             },
@@ -1073,7 +1578,8 @@ fn is_always_allowed(config: &Config, app_name: &str) -> bool {
 
 fn is_protected_from_kill(config: &Config, session_free: &[String], app_name: &str) -> bool {
     let norm = normalize_exe_name(app_name);
-    is_always_allowed(config, app_name)
+    is_protected_system_or_devtool(app_name, None)
+        || is_always_allowed(config, app_name)
         || config.free_apps.iter().any(|a| normalize_exe_name(a) == norm)
         || session_free.iter().any(|a| normalize_exe_name(a) == norm)
 }

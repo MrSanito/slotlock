@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::stats::StatsSummary;
+use crate::stats::PeriodStatsSummary;
 use crate::win::{to_wide_null, OpenWindowDto, RunningApp};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufReader, Read, Write};
@@ -37,7 +37,13 @@ pub enum PipeRequest {
     },
     ListRunningApps,
     ListOpenWindows,
-    GetStats,
+    QueryStats {
+        #[serde(default = "default_granularity")]
+        granularity: String,
+        #[serde(default)]
+        offset: i32,
+    },
+    ExportBackup,
     ToggleSession,
     StartSession {
         #[serde(default)]
@@ -46,7 +52,17 @@ pub enum PipeRequest {
         keep_hwnds: Vec<isize>,
         #[serde(default)]
         allow_apps_once: Vec<String>,
+        #[serde(default)]
+        flow_minutes: Option<u32>,
     },
+    PauseFlow,
+    ResumeFlow,
+    ResetFlow,
+    StartBreak {
+        #[serde(default)]
+        break_minutes: Option<u32>,
+    },
+    SkipBreak,
     EndSession,
     ForceEndSession,
     CancelCountdown,
@@ -58,20 +74,53 @@ pub enum PipeRequest {
     },
 }
 
+fn default_granularity() -> String {
+    "week".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletedFlowApp {
+    pub exe_name: String,
+    pub exe_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletedFlowSummary {
+    pub flow_id: String,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub started_at: u64,
+    pub ended_at: u64,
+    pub duration_secs: u64,
+    pub planned_secs: u64,
+    pub completed: bool,
+    pub apps_used: Vec<CompletedFlowApp>,
+    pub blocks_count: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatePayload {
     pub session_active: bool,
     pub mode: String,
+    pub flow_phase: String,
     pub profile_id: String,
     pub profile_name: String,
     pub max_tabs: Option<u32>,
     pub max_windows: Option<u32>,
     pub cooldown_minutes: u32,
+    pub flow_minutes: u32,
+    pub break_minutes: u32,
+    pub flow_remaining_secs: Option<u64>,
+    pub flow_elapsed_secs: u64,
+    pub flow_planned_secs: u64,
+    pub flow_cycle_count: u32,
     pub countdown_remaining_secs: Option<u64>,
     pub pending_config_remaining_secs: Option<u64>,
     pub dry_run: bool,
     pub autostart: bool,
     pub active_slots: Vec<ActiveSlotStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_completed_summary: Option<CompletedFlowSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,8 +149,12 @@ pub enum PipeResponse {
     OpenWindows {
         windows: Vec<OpenWindowDto>,
     },
-    Stats {
-        summary: StatsSummary,
+    PeriodStats {
+        summary: PeriodStatsSummary,
+    },
+    Backup {
+        csv_path: String,
+        json_path: String,
     },
     Result {
         ok: bool,
@@ -456,12 +509,13 @@ mod tests {
             PipeRequest::StartSession {
                 profile_id: None,
                 ref keep_hwnds,
-                ref allow_apps_once
+                ref allow_apps_once,
+                flow_minutes: None,
             } if keep_hwnds.is_empty() && allow_apps_once.is_empty()
         ));
 
         let req4: PipeRequest = serde_json::from_str(
-            r#"{"type":"start_session","profile_id":"focus","keep_hwnds":[101,202],"allow_apps_once":["Discord.exe"]}"#,
+            r#"{"type":"start_session","profile_id":"focus","keep_hwnds":[101,202],"allow_apps_once":["Discord.exe"],"flow_minutes":25}"#,
         )
         .expect("parse picker start");
         assert!(matches!(
@@ -469,7 +523,8 @@ mod tests {
             PipeRequest::StartSession {
                 profile_id: Some(ref p),
                 ref keep_hwnds,
-                ref allow_apps_once
+                ref allow_apps_once,
+                flow_minutes: Some(25),
             } if p == "focus" && keep_hwnds == &[101, 202] && allow_apps_once == &["Discord.exe"]
         ));
 
