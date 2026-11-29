@@ -29,13 +29,16 @@ if (Test-Path $readme) {
 $startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\SlotLock"
 New-Item -ItemType Directory -Force -Path $startMenu | Out-Null
 
+Remove-Item (Join-Path $startMenu "SlotLock Settings.lnk") -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $startMenu "SlotLock Daemon (Tray).lnk") -ErrorAction SilentlyContinue
+
 $wsh = New-Object -ComObject WScript.Shell
-$s1 = $wsh.CreateShortcut((Join-Path $startMenu "SlotLock Settings.lnk"))
+$s1 = $wsh.CreateShortcut((Join-Path $startMenu "SlotLock.lnk"))
 $s1.TargetPath = Join-Path $installDir "slotlock-ui.exe"
 $s1.WorkingDirectory = $installDir
 $s1.Save()
 
-$s2 = $wsh.CreateShortcut((Join-Path $startMenu "SlotLock Daemon (Tray).lnk"))
+$s2 = $wsh.CreateShortcut((Join-Path $startMenu "SlotLock Tray.lnk"))
 $s2.TargetPath = Join-Path $installDir "slotlock.exe"
 $s2.Arguments = "--tray"
 $s2.WorkingDirectory = $installDir

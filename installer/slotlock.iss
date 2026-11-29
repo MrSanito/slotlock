@@ -28,7 +28,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "autostart"; Description: "Start SlotLock automatically at Windows logon"; GroupDescription: "Additional options:"
-Name: "desktopicon"; Description: "Create a &desktop shortcut for SlotLock Settings"; GroupDescription: "Additional options:"; Flags: unchecked
+Name: "desktopicon"; Description: "Create a &desktop shortcut for SlotLock"; GroupDescription: "Additional options:"; Flags: unchecked
 
 [Files]
 Source: "..\daemon\target\release\{#MyAppDaemonExe}"; DestDir: "{app}"; Flags: ignoreversion
@@ -36,16 +36,16 @@ Source: "..\ui\src-tauri\target\release\{#MyAppUiExe}"; DestDir: "{app}"; Flags:
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\SlotLock Settings"; Filename: "{app}\{#MyAppUiExe}"
-Name: "{group}\SlotLock Daemon (Tray)"; Filename: "{app}\{#MyAppDaemonExe}"; Parameters: "--tray"
+Name: "{group}\SlotLock"; Filename: "{app}\{#MyAppUiExe}"
+Name: "{group}\SlotLock Tray"; Filename: "{app}\{#MyAppDaemonExe}"; Parameters: "--tray"
 Name: "{group}\Uninstall SlotLock"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\SlotLock Settings"; Filename: "{app}\{#MyAppUiExe}"; Tasks: desktopicon
+Name: "{autodesktop}\SlotLock"; Filename: "{app}\{#MyAppUiExe}"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SlotLock"; ValueData: """{app}\{#MyAppDaemonExe}"" --tray"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{app}\{#MyAppDaemonExe}"; Parameters: "--tray"; Description: "Launch SlotLock in system tray"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppUiExe}"; Description: "Launch SlotLock"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "taskkill"; Parameters: "/IM {#MyAppDaemonExe} /F"; Flags: runhidden; RunOnceId: "KillDaemon"
