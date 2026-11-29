@@ -54,6 +54,8 @@ pub enum PipeRequest {
         allow_apps_once: Vec<String>,
         #[serde(default)]
         flow_minutes: Option<u32>,
+        #[serde(default)]
+        strict_allowed_only: bool,
     },
     PauseFlow,
     ResumeFlow,
@@ -511,11 +513,12 @@ mod tests {
                 ref keep_hwnds,
                 ref allow_apps_once,
                 flow_minutes: None,
+                strict_allowed_only: false,
             } if keep_hwnds.is_empty() && allow_apps_once.is_empty()
         ));
 
         let req4: PipeRequest = serde_json::from_str(
-            r#"{"type":"start_session","profile_id":"focus","keep_hwnds":[101,202],"allow_apps_once":["Discord.exe"],"flow_minutes":25}"#,
+            r#"{"type":"start_session","profile_id":"focus","keep_hwnds":[101,202],"allow_apps_once":["Discord.exe"],"flow_minutes":25,"strict_allowed_only":true}"#,
         )
         .expect("parse picker start");
         assert!(matches!(
@@ -525,6 +528,7 @@ mod tests {
                 ref keep_hwnds,
                 ref allow_apps_once,
                 flow_minutes: Some(25),
+                strict_allowed_only: true,
             } if p == "focus" && keep_hwnds == &[101, 202] && allow_apps_once == &["Discord.exe"]
         ));
 

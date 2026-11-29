@@ -320,15 +320,41 @@ pub fn decide_with_overrides(
     candidate_hwnd: Option<isize>,
     session_free_apps: &[String],
 ) -> Decision {
+    decide_with_mode(
+        config,
+        session_active,
+        live,
+        sticky,
+        now_ms,
+        app,
+        candidate_hwnd,
+        session_free_apps,
+        false,
+    )
+}
+
+/// Decision function supporting explicit strict-allow mode (when the user chooses exact allowed
+/// apps in the Session Picker and expects all deselected user apps to close).
+#[allow(clippy::too_many_arguments)]
+pub fn decide_with_mode(
+    config: &Config,
+    session_active: bool,
+    live: &LiveState,
+    sticky: Option<&SlotStickyTracker>,
+    now_ms: u64,
+    app: &AppRef,
+    candidate_hwnd: Option<isize>,
+    session_free_apps: &[String],
+    strict_allowed_only: bool,
+) -> Decision {
     let norm = app.normalized();
     if norm.is_empty() {
         return Decision::Allow;
     }
 
-    // 1. Built-in Docker/devtool/system safeguard, always_allowed, free_apps, or temporary per-session free app
+    // 1. Always protect Docker/devtools/system essentials, plus user's explicit session allowlist.
     if is_protected_system_or_devtool(&app.name, app.path.as_deref())
         || contains_exe(&config.always_allowed, &norm)
-        || contains_exe(&config.free_apps, &norm)
         || contains_exe(session_free_apps, &norm)
     {
         return Decision::Allow;
@@ -336,6 +362,15 @@ pub fn decide_with_overrides(
 
     // 2. Inactive session allows everything
     if !session_active {
+        return Decision::Allow;
+    }
+
+    // When started via explicit picker selection, anything NOT checked by the user closes.
+    if strict_allowed_only {
+        return Decision::Deny(Reason::NotInProfile);
+    }
+
+    if contains_exe(&config.free_apps, &norm) {
         return Decision::Allow;
     }
 
@@ -416,12 +451,31 @@ pub fn plan_sweep(
 
 /// Plans enforcement actions across currently open windows, prioritizing user-selected `preferred_hwnds`
 /// first so exact windows selected in the session picker keep their slots over duplicates.
+#[cfg(test)]
 pub fn plan_sweep_with_preferences(
     config: &Config,
     session_active: bool,
     windows: &[WindowInfo],
     preferred_hwnds: &[isize],
     session_free_apps: &[String],
+) -> Vec<SweepAction> {
+    plan_sweep_with_mode(
+        config,
+        session_active,
+        windows,
+        preferred_hwnds,
+        session_free_apps,
+        false,
+    )
+}
+
+pub fn plan_sweep_with_mode(
+    config: &Config,
+    session_active: bool,
+    windows: &[WindowInfo],
+    preferred_hwnds: &[isize],
+    session_free_apps: &[String],
+    strict_allowed_only: bool,
 ) -> Vec<SweepAction> {
     if !session_active {
         return Vec::new();
@@ -447,7 +501,7 @@ pub fn plan_sweep_with_preferences(
         if !seen_hwnds.insert(win.hwnd) {
             continue;
         }
-        match decide_with_overrides(
+        match decide_with_mode(
             config,
             true,
             &accepted,
@@ -456,6 +510,7 @@ pub fn plan_sweep_with_preferences(
             &win.app,
             None,
             session_free_apps,
+            strict_allowed_only,
         ) {
             Decision::Allow => {
                 let norm = win.app.normalized();
@@ -787,5 +842,20 @@ mod tests {
             decide(&cfg, true, &live, None, 0, &AppRef::from_name("Discord.exe"), None),
             Decision::Deny(Reason::NotInProfile)
         );
+    }
+
+    #[test]
+    fn strict_allowed_only_closes_unchecked_profile_and_free_apps() {
+        let cfg = Config::default();
+        let windows = vec![
+            win(1, "brave.exe"),
+            win(2, "Code.exe"),
+            win(3, "Spotify.exe"),
+            win(4, "Docker Desktop.exe"),
+        ];
+        let allowed = vec!["brave.exe".to_string()];
+        let actions = plan_sweep_with_mode(&cfg, true, &windows, &[1], &allowed, true);
+        let closed: Vec<isize> = actions.iter().map(|a| a.hwnd).collect();
+        assert_eq!(closed, vec![2, 3]);
     }
 }

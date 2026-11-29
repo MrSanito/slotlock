@@ -2,8 +2,8 @@ use crate::config::{
     config_path, load_existing, normalize_exe_name, save_atomic, Config,
 };
 use crate::engine::{
-    decide_with_overrides, is_protected_system_or_devtool, plan_sweep_with_preferences, AppRef,
-    Decision, LiveState, Reason, SlotStickyTracker,
+    decide_with_mode, is_protected_system_or_devtool, plan_sweep_with_mode, AppRef, Decision,
+    LiveState, Reason, SlotStickyTracker,
 };
 use crate::log::{self, format_local_date, local_hour, unix_seconds_now};
 use crate::pipe::{
@@ -76,6 +76,7 @@ pub struct DaemonRuntime {
     pending_splash: HashSet<isize>,
     waited_brave_hwnds: HashSet<isize>,
     session_temp_free_apps: Vec<String>,
+    session_strict_allowed_only: bool,
     session_used_apps: BTreeMap<String, CompletedFlowApp>,
     session_blocks_count: u64,
     last_completed_summary: Option<CompletedFlowSummary>,
@@ -106,6 +107,7 @@ impl DaemonRuntime {
             pending_splash: HashSet::new(),
             waited_brave_hwnds: HashSet::new(),
             session_temp_free_apps: Vec::new(),
+            session_strict_allowed_only: false,
             session_used_apps: BTreeMap::new(),
             session_blocks_count: 0,
             last_completed_summary: None,
@@ -377,12 +379,14 @@ impl DaemonRuntime {
                 keep_hwnds,
                 allow_apps_once,
                 flow_minutes,
+                strict_allowed_only,
             } => {
                 self.start_session_with_preferences(
                     profile_id,
                     keep_hwnds,
                     allow_apps_once,
                     flow_minutes,
+                    strict_allowed_only,
                 );
                 PipeResponse::State {
                     state: self.build_state_payload(),
@@ -575,7 +579,7 @@ impl DaemonRuntime {
         let live = LiveState::from_windows(&windows);
         let now_ms = self.now_ms();
         for w in &windows {
-            let dec = decide_with_overrides(
+            let dec = decide_with_mode(
                 &self.config,
                 true,
                 &live,
@@ -584,6 +588,7 @@ impl DaemonRuntime {
                 &w.app,
                 Some(w.hwnd),
                 &self.session_temp_free_apps,
+                self.session_strict_allowed_only,
             );
             if matches!(dec, Decision::Allow) {
                 self.record_allowed_window_app(&w.app.name, w.app.path.as_deref());
@@ -592,7 +597,7 @@ impl DaemonRuntime {
     }
 
     fn start_session(&mut self) {
-        self.start_session_with_preferences(None, Vec::new(), Vec::new(), None);
+        self.start_session_with_preferences(None, Vec::new(), Vec::new(), None, false);
     }
 
     fn start_session_with_preferences(
@@ -601,6 +606,7 @@ impl DaemonRuntime {
         keep_hwnds: Vec<isize>,
         allow_apps_once: Vec<String>,
         requested_flow_minutes: Option<u32>,
+        strict_allowed_only: bool,
     ) {
         if self.session.is_enforcing() {
             return;
@@ -615,6 +621,7 @@ impl DaemonRuntime {
             }
         }
         self.session_temp_free_apps = allow_apps_once;
+        self.session_strict_allowed_only = strict_allowed_only;
         self.session_used_apps.clear();
         self.session_blocks_count = 0;
         self.last_completed_summary = None;
@@ -822,6 +829,7 @@ impl DaemonRuntime {
         self.waited_brave_hwnds.clear();
         self.sticky.clear();
         self.session_temp_free_apps.clear();
+        self.session_strict_allowed_only = false;
 
         self.session = SessionState::BreakRunning {
             break_id: format!("break_{}_{}", now, std::process::id()),
@@ -1006,6 +1014,7 @@ impl DaemonRuntime {
         self.pending_splash.clear();
         self.waited_brave_hwnds.clear();
         self.session_temp_free_apps.clear();
+        self.session_strict_allowed_only = false;
         save_session(&self.data_dir, &self.session, now);
 
         if !was_idle {
@@ -1188,6 +1197,7 @@ impl DaemonRuntime {
                     self.waited_brave_hwnds.clear();
                     self.sticky.clear();
                     self.session_temp_free_apps.clear();
+                    self.session_strict_allowed_only = false;
 
                     if self.config.session.break_minutes > 0 {
                         let b_secs = (self.config.session.break_minutes as u64) * 60;
@@ -1302,12 +1312,13 @@ impl DaemonRuntime {
             self.sticky.sync_live(profile, &live, self.now_ms());
         }
 
-        let actions = plan_sweep_with_preferences(
+        let actions = plan_sweep_with_mode(
             &self.config,
             self.session.is_enforcing(),
             &windows,
             preferred_hwnds,
             &self.session_temp_free_apps,
+            self.session_strict_allowed_only,
         );
         for (idx, action) in actions.into_iter().enumerate() {
             if stagger && idx > 0 {
@@ -1353,7 +1364,7 @@ impl DaemonRuntime {
             name: exe_name.clone(),
             path: Some(exe_path.clone()),
         };
-        match decide_with_overrides(
+        match decide_with_mode(
             &self.config,
             true,
             &live,
@@ -1362,6 +1373,7 @@ impl DaemonRuntime {
             &app,
             Some(hwnd_raw),
             &self.session_temp_free_apps,
+            self.session_strict_allowed_only,
         ) {
             Decision::Allow => {
                 self.record_allowed_window_app(&exe_name, Some(&exe_path));

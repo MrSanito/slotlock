@@ -194,6 +194,7 @@ export default function App() {
     allowAppsOnce: string[];
     newPermanentFreeApps: string[];
     flowMinutes: number;
+    strictAllowedOnly?: boolean;
   }) => {
     if (payload.newPermanentFreeApps.length > 0) {
       const existing = new Set(snapshot.config.free_apps.map((a) => a.toLowerCase()));
@@ -212,6 +213,7 @@ export default function App() {
       keep_hwnds: payload.keepHwnds,
       allow_apps_once: payload.allowAppsOnce,
       flow_minutes: payload.flowMinutes,
+      strict_allowed_only: payload.strictAllowedOnly ?? true,
     });
 
     // Show the always-on-top Flow State Timer over all windows (and hide setup if launched from --pick)
