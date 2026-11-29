@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "SlotLock Settings",
+  "productName": "SlotLock",
   "version": "0.9.0",
   "identifier": "com.slotlock.ui",
   "build": {
@@ -12,12 +12,27 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "SlotLock",
-        "width": 1000,
-        "height": 700,
+        "width": 1020,
+        "height": 720,
         "minWidth": 820,
         "minHeight": 560,
         "resizable": true
+      },
+      {
+        "label": "flow-timer",
+        "title": "SlotLock Flow",
+        "url": "index.html?window=timer",
+        "width": 288,
+        "height": 204,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "resizable": false,
+        "skipTaskbar": true,
+        "visible": false,
+        "shadow": false
       }
     ],
     "security": {
