@@ -1,8 +1,22 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { OpenWindow, RunningApp, SlotLockConfig, UiSnapshot } from "./types";
+import type {
+  OpenWindow,
+  PeriodStatsSummary,
+  RunningApp,
+  SlotLockConfig,
+  StatsGranularity,
+  UiSnapshot,
+} from "./types";
 
 export async function getSnapshot(): Promise<UiSnapshot> {
   return invoke<UiSnapshot>("get_snapshot");
+}
+
+export async function queryStats(
+  granularity: StatsGranularity,
+  offset: number
+): Promise<PeriodStatsSummary> {
+  return invoke<PeriodStatsSummary>("query_stats", { granularity, offset });
 }
 
 export async function sendDaemonAction(
@@ -33,6 +47,26 @@ export async function exportStatsCsv(): Promise<string> {
   return invoke<string>("export_stats_csv");
 }
 
+export async function exportHistoryBackup(): Promise<{ csv_path: string; json_path: string }> {
+  return invoke("export_history_backup");
+}
+
+export async function showFlowTimer(hideMain = false): Promise<void> {
+  return invoke("show_flow_timer", { hideMain });
+}
+
+export async function hideFlowTimer(): Promise<void> {
+  return invoke("hide_flow_timer");
+}
+
+export async function showMainWindow(tab?: string): Promise<void> {
+  return invoke("show_main_window", { tab: tab ?? null });
+}
+
 export async function closeApp(): Promise<void> {
   return invoke("close_app");
+}
+
+export async function getAppIcons(paths: string[]): Promise<Record<string, string>> {
+  return invoke<Record<string, string>>("get_app_icons", { paths });
 }

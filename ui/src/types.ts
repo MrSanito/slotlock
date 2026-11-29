@@ -16,6 +16,8 @@ export interface SessionConfig {
   active_profile: string;
   autostart: boolean;
   prompt_picker_on_start?: boolean;
+  flow_minutes?: number;
+  break_minutes?: number;
 }
 
 export interface EnforcementConfig {
@@ -49,19 +51,47 @@ export interface ActiveSlotStatus {
   open_windows: number;
 }
 
+export type FlowPhase = "idle" | "flow_running" | "flow_paused" | "break_running";
+
+export interface CompletedFlowApp {
+  exe_name: string;
+  exe_path: string;
+}
+
+export interface CompletedFlowSummary {
+  flow_id: string;
+  profile_id: string;
+  profile_name: string;
+  started_at: number;
+  ended_at: number;
+  duration_secs: number;
+  planned_secs: number;
+  completed: boolean;
+  apps_used: CompletedFlowApp[];
+  blocks_count: number;
+}
+
 export interface DaemonStatePayload {
   session_active: boolean;
-  mode: "idle" | "active" | "ending_countdown";
+  mode: string;
+  flow_phase: FlowPhase;
   profile_id: string;
   profile_name: string;
   max_tabs?: number | null;
   max_windows?: number | null;
   cooldown_minutes: number;
+  flow_minutes: number;
+  break_minutes: number;
+  flow_remaining_secs?: number | null;
+  flow_elapsed_secs: number;
+  flow_planned_secs: number;
+  flow_cycle_count: number;
   countdown_remaining_secs?: number | null;
   pending_config_remaining_secs?: number | null;
   dry_run: boolean;
   autostart: boolean;
   active_slots: ActiveSlotStatus[];
+  last_completed_summary?: CompletedFlowSummary | null;
 }
 
 export interface RunningApp {
@@ -78,12 +108,15 @@ export interface OpenWindow {
   exe_path: string;
   title: string;
   icon_data_url?: string | null;
+  is_protected_devtool?: boolean;
 }
 
-export interface DailyMetric {
-  date: string;
+export interface PeriodBucket {
+  label: string;
+  sub_label: string;
   focus_minutes: number;
-  blocks: number;
+  flows: number;
+  is_current: boolean;
 }
 
 export interface AppBlockCount {
@@ -91,12 +124,23 @@ export interface AppBlockCount {
   count: number;
 }
 
-export interface StatsSummary {
-  days: DailyMetric[];
+export type StatsGranularity = "day" | "week" | "month" | "year";
+
+export interface PeriodStatsSummary {
+  granularity: StatsGranularity;
+  offset: number;
+  period_label: string;
+  flows_started: number;
+  flows_completed: number;
+  focus_minutes: number;
+  breaks_started: number;
+  breaks_completed: number;
+  break_minutes: number;
+  blocks_count: number;
+  all_time_focus_minutes: number;
+  all_time_flows: number;
+  buckets: PeriodBucket[];
   top_blocked_apps: AppBlockCount[];
-  total_focus_minutes: number;
-  total_blocks: number;
-  early_exits: number;
 }
 
 export interface UiSnapshot {
@@ -104,6 +148,6 @@ export interface UiSnapshot {
   picker_mode: boolean;
   state: DaemonStatePayload | null;
   config: SlotLockConfig;
-  stats: StatsSummary;
+  stats: PeriodStatsSummary;
   data_dir: string;
 }

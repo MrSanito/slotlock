@@ -7,3 +7,11 @@
 body {
   font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
 }
+
+html.timer-transparent,
+html.timer-transparent body,
+html.timer-transparent #root {
+  background: transparent !important;
+  background-color: transparent !important;
+  overflow: hidden;
+}

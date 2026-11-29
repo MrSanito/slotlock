@@ -30,7 +30,6 @@ export function AppsView({ config, daemonConnected, targetSlot, onSaveConfig }: 
   }, [config]);
 
   const refreshApps = async () => {
-    if (!daemonConnected) return;
     setLoading(true);
     try {
       const list = await listRunningApps();
@@ -103,7 +102,7 @@ export function AppsView({ config, daemonConnected, targetSlot, onSaveConfig }: 
           </div>
           <button
             onClick={refreshApps}
-            disabled={!daemonConnected || loading}
+            disabled={loading}
             className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-700 disabled:opacity-50 cursor-pointer"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -111,9 +110,9 @@ export function AppsView({ config, daemonConnected, targetSlot, onSaveConfig }: 
           </button>
         </div>
 
-        {!daemonConnected ? (
+        {!daemonConnected && apps.length === 0 ? (
           <p className="text-sm text-zinc-400">
-            Start the daemon on the Dashboard to inspect live running apps.
+            Connecting background guard — click Refresh to scan your open windows.
           </p>
         ) : apps.length === 0 ? (
           <p className="text-sm text-zinc-400">No visible user windows detected.</p>
@@ -126,13 +125,15 @@ export function AppsView({ config, daemonConnected, targetSlot, onSaveConfig }: 
               >
                 <div className="flex items-center gap-3 min-w-0">
                   {app.icon_data_url ? (
-                    <img
-                      src={app.icon_data_url}
-                      alt=""
-                      className="h-7 w-7 rounded bg-zinc-900 object-contain p-0.5"
-                    />
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-zinc-200/15 ring-1 ring-white/15 p-1.5">
+                      <img
+                        src={app.icon_data_url}
+                        alt=""
+                        className="h-full w-full object-contain"
+                      />
+                    </div>
                   ) : (
-                    <div className="flex h-7 w-7 items-center justify-center rounded bg-zinc-800 text-zinc-400">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-zinc-800 ring-1 ring-white/10 text-zinc-400">
                       <AppWindow className="h-4 w-4" />
                     </div>
                   )}

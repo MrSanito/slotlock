@@ -1,59 +1,144 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { LayoutDashboard, Sliders, AppWindow, Settings, BarChart3, Lock } from "lucide-react";
 import {
-  closeApp,
-  exportStatsCsv,
   getSnapshot,
   saveConfig,
   sendDaemonAction,
+  showFlowTimer,
   startDaemon,
+  closeApp,
 } from "./api";
-import type { SlotLockConfig, UiSnapshot } from "./types";
+import type { CompletedFlowSummary, SlotLockConfig, UiSnapshot } from "./types";
 import { DashboardView } from "./components/DashboardView";
 import { ProfilesView } from "./components/ProfilesView";
 import { AppsView } from "./components/AppsView";
 import { SettingsView } from "./components/SettingsView";
 import { StatsView } from "./components/StatsView";
 import { SessionPickerModal } from "./components/SessionPickerModal";
+import { ConfirmKillModal } from "./components/ConfirmKillModal";
+import { CongratsModal } from "./components/CongratsModal";
 
 type Tab = "dashboard" | "profiles" | "apps" | "settings" | "stats";
 
 export default function App() {
   const [tab, setTab] = useState<Tab>("dashboard");
   const [snapshot, setSnapshot] = useState<UiSnapshot | null>(null);
+  const [startingDaemon, setStartingDaemon] = useState<boolean>(true);
+  const [daemonError, setDaemonError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [showPicker, setShowPicker] = useState(false);
+  const [showKillConfirm, setShowKillConfirm] = useState(false);
+  const [congratsSummary, setCongratsSummary] = useState<CompletedFlowSummary | null>(null);
+  const [customMinutes, setCustomMinutes] = useState<number | null>(null);
   const [targetSlot, setTargetSlot] = useState<{ profileId: string; slotIndex: number } | null>(
     null
   );
+  const seenSummaryIdsRef = useRef<Set<string>>(new Set());
+  const prevPhaseRef = useRef<string | undefined>(undefined);
 
   const showToast = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3500);
   };
 
-  const refresh = async () => {
+  const showCongratsOnce = (summary?: CompletedFlowSummary | null) => {
+    if (!summary || seenSummaryIdsRef.current.has(summary.flow_id)) return;
+    seenSummaryIdsRef.current.add(summary.flow_id);
+    setCongratsSummary(summary);
+  };
+
+  const refresh = async (): Promise<UiSnapshot | null> => {
     try {
       const next = await getSnapshot();
       setSnapshot(next);
+      if (next.daemon_connected) {
+        setStartingDaemon(false);
+        setDaemonError(null);
+      }
+      const nextPhase = next.state?.flow_phase;
+      if (
+        prevPhaseRef.current === "flow_running" &&
+        nextPhase !== "flow_running" &&
+        next.state?.last_completed_summary?.completed
+      ) {
+        showCongratsOnce(next.state.last_completed_summary);
+      }
+      prevPhaseRef.current = nextPhase;
+      return next;
     } catch (e) {
       showToast(String(e));
+      return null;
+    }
+  };
+
+  const handleStartDaemon = async () => {
+    setStartingDaemon(true);
+    setDaemonError(null);
+    try {
+      await startDaemon();
+      await refresh();
+      showToast("SlotLock focus guard ready");
+    } catch (e) {
+      const msg = String(e);
+      setDaemonError(msg);
+      showToast(msg);
+    } finally {
+      setStartingDaemon(false);
     }
   };
 
   useEffect(() => {
     refresh();
+    const unlistenNav = listen<string>("navigate-tab", (event) => {
+      const nextTab = event.payload as Tab;
+      if (["dashboard", "profiles", "apps", "settings", "stats"].includes(nextTab)) {
+        setTab(nextTab);
+      }
+      refresh();
+    });
+    const unlistenPicker = listen("open-picker", () => {
+      setShowPicker(true);
+      refresh();
+    });
+    const unlistenExitPicker = listen("exit-picker-mode", () => {
+      refresh();
+    });
+    const unlistenDaemon = listen<{ connected: boolean; error: string | null }>(
+      "daemon-state-changed",
+      (event) => {
+        setStartingDaemon(false);
+        setDaemonError(event.payload?.error ?? null);
+        refresh();
+      }
+    );
+    const unlistenSummary = listen<CompletedFlowSummary>("flow-summary", (event) => {
+      showCongratsOnce(event.payload);
+      refresh();
+    });
+    return () => {
+      unlistenNav.then((unlisten) => unlisten());
+      unlistenPicker.then((unlisten) => unlisten());
+      unlistenExitPicker.then((unlisten) => unlisten());
+      unlistenDaemon.then((unlisten) => unlisten());
+      unlistenSummary.then((unlisten) => unlisten());
+    };
   }, []);
 
   useEffect(() => {
-    const countdownActive =
-      snapshot?.state?.countdown_remaining_secs != null ||
-      snapshot?.state?.pending_config_remaining_secs != null;
-    if (!countdownActive) return;
+    if (!snapshot) return;
+    const phase = snapshot.state?.flow_phase ?? "idle";
+    const ticking =
+      !snapshot.daemon_connected ||
+      phase === "flow_running" ||
+      phase === "break_running" ||
+      snapshot.state?.pending_config_remaining_secs != null;
+    if (!ticking) return;
     const timer = setInterval(refresh, 1000);
     return () => clearInterval(timer);
   }, [
-    snapshot?.state?.countdown_remaining_secs,
+    snapshot?.daemon_connected,
+    snapshot?.state?.flow_phase,
     snapshot?.state?.pending_config_remaining_secs,
   ]);
 
@@ -79,6 +164,20 @@ export default function App() {
     }
   };
 
+  const handleConfirmedKillSession = async () => {
+    setShowKillConfirm(false);
+    try {
+      await sendDaemonAction({ type: "force_end_session" });
+      showToast("Session ended — all restrictions removed");
+      const next = await refresh();
+      if (next?.state?.last_completed_summary) {
+        showCongratsOnce(next.state.last_completed_summary);
+      }
+    } catch (e) {
+      showToast(String(e));
+    }
+  };
+
   if (!snapshot) {
     return (
       <div className="flex h-screen items-center justify-center bg-zinc-950 text-sm text-zinc-400">
@@ -87,11 +186,14 @@ export default function App() {
     );
   }
 
+  const effectiveMinutes = customMinutes ?? snapshot.config.session.flow_minutes ?? 30;
+
   const handleConfirmSessionPicker = async (payload: {
     profileId: string;
     keepHwnds: number[];
     allowAppsOnce: string[];
     newPermanentFreeApps: string[];
+    flowMinutes: number;
   }) => {
     if (payload.newPermanentFreeApps.length > 0) {
       const existing = new Set(snapshot.config.free_apps.map((a) => a.toLowerCase()));
@@ -109,15 +211,18 @@ export default function App() {
       profile_id: payload.profileId,
       keep_hwnds: payload.keepHwnds,
       allow_apps_once: payload.allowAppsOnce,
+      flow_minutes: payload.flowMinutes,
     });
 
+    // Show the always-on-top Flow State Timer over all windows (and hide setup if launched from --pick)
+    await showFlowTimer(snapshot.picker_mode);
+
     if (snapshot.picker_mode) {
-      await closeApp();
       return;
     }
 
     setShowPicker(false);
-    showToast("Focus session started");
+    showToast("Flow session started");
     await refresh();
   };
 
@@ -138,7 +243,7 @@ export default function App() {
       { id: "profiles", label: "Profiles", icon: Sliders },
       { id: "apps", label: "Apps", icon: AppWindow },
       { id: "settings", label: "Settings", icon: Settings },
-      { id: "stats", label: "Stats", icon: BarChart3 },
+      { id: "stats", label: "Statistics", icon: BarChart3 },
     ];
 
   return (
@@ -151,8 +256,11 @@ export default function App() {
           <div>
             <h1 className="text-sm font-semibold leading-none text-zinc-100">SlotLock</h1>
             <p className="mt-1 text-[11px] text-zinc-500">
-              {snapshot.daemon_connected ? "Daemon connected" : "Daemon offline"} ·{" "}
-              {snapshot.data_dir}
+              {snapshot.daemon_connected
+                ? `Focus guard active · ${snapshot.state?.profile_name ?? snapshot.config.session.active_profile} profile`
+                : startingDaemon
+                ? "Starting background guard..."
+                : "Background guard not running"}
             </p>
           </div>
         </div>
@@ -184,26 +292,23 @@ export default function App() {
           {tab === "dashboard" && (
             <DashboardView
               daemonConnected={snapshot.daemon_connected}
+              startingDaemon={startingDaemon}
+              daemonError={daemonError}
               state={snapshot.state}
               config={snapshot.config}
-              onStartDaemon={async () => {
-                try {
-                  await startDaemon();
-                  await refresh();
-                  showToast("Daemon started");
-                } catch (e) {
-                  showToast(String(e));
-                }
+              selectedMinutes={effectiveMinutes}
+              onChangeMinutes={(mins) => setCustomMinutes(mins)}
+              onStartDaemon={handleStartDaemon}
+              onOpenPicker={() => setShowPicker(true)}
+              onPauseOrResume={() => {
+                const phase = snapshot.state?.flow_phase;
+                handleAction({
+                  type: phase === "flow_running" ? "pause_flow" : "resume_flow",
+                });
               }}
-              onToggleSession={() => {
-                if (snapshot.state?.session_active) {
-                  handleAction({ type: "end_session" });
-                } else {
-                  setShowPicker(true);
-                }
-              }}
-              onForceStop={() => handleAction({ type: "force_end_session" }, "Focus blocker stopped")}
-              onCancelCountdown={() => handleAction({ type: "cancel_countdown" })}
+              onStartBreak={() => handleAction({ type: "start_break" }, "Break started — apps unlocked")}
+              onKillSession={() => setShowKillConfirm(true)}
+              onPopOutTimer={() => showFlowTimer(false)}
               onSwitchProfile={(profile_id) =>
                 handleAction({ type: "switch_profile", profile_id })
               }
@@ -250,15 +355,9 @@ export default function App() {
 
           {tab === "stats" && (
             <StatsView
-              stats={snapshot.stats}
-              onExportCsv={async () => {
-                try {
-                  const path = await exportStatsCsv();
-                  showToast(`Exported CSV to ${path}`);
-                } catch (e) {
-                  showToast(String(e));
-                }
-              }}
+              initialStats={snapshot.stats}
+              dataDir={snapshot.data_dir}
+              onToast={showToast}
             />
           )}
         </div>
@@ -267,10 +366,26 @@ export default function App() {
       {showPicker && (
         <SessionPickerModal
           config={snapshot.config}
+          initialFlowMinutes={effectiveMinutes}
           onCancel={() => setShowPicker(false)}
           onConfirm={handleConfirmSessionPicker}
         />
       )}
+
+      <ConfirmKillModal
+        open={showKillConfirm}
+        onCancel={() => setShowKillConfirm(false)}
+        onConfirm={handleConfirmedKillSession}
+      />
+
+      <CongratsModal
+        summary={congratsSummary}
+        onClose={() => setCongratsSummary(null)}
+        onViewStats={() => {
+          setCongratsSummary(null);
+          setTab("stats");
+        }}
+      />
 
       {toast && (
         <div className="fixed bottom-4 right-4 rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2.5 text-xs text-zinc-100 shadow-xl">
