@@ -309,6 +309,7 @@ pub fn decide(
 }
 
 /// Decision function supporting per-session temporary allowlisted apps chosen in the picker modal.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn decide_with_overrides(
     config: &Config,

@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { LayoutDashboard, Sliders, AppWindow, Settings, BarChart3, Lock } from "lucide-react";
 import {
+  getLiveState,
   getSnapshot,
   saveConfig,
   sendDaemonAction,
@@ -11,13 +12,28 @@ import {
 } from "./api";
 import type { CompletedFlowSummary, SlotLockConfig, UiSnapshot } from "./types";
 import { DashboardView } from "./components/DashboardView";
-import { ProfilesView } from "./components/ProfilesView";
-import { AppsView } from "./components/AppsView";
-import { SettingsView } from "./components/SettingsView";
-import { StatsView } from "./components/StatsView";
-import { SessionPickerModal } from "./components/SessionPickerModal";
-import { ConfirmKillModal } from "./components/ConfirmKillModal";
-import { CongratsModal } from "./components/CongratsModal";
+
+const ProfilesView = lazy(() =>
+  import("./components/ProfilesView").then((m) => ({ default: m.ProfilesView }))
+);
+const AppsView = lazy(() =>
+  import("./components/AppsView").then((m) => ({ default: m.AppsView }))
+);
+const SettingsView = lazy(() =>
+  import("./components/SettingsView").then((m) => ({ default: m.SettingsView }))
+);
+const StatsView = lazy(() =>
+  import("./components/StatsView").then((m) => ({ default: m.StatsView }))
+);
+const SessionPickerModal = lazy(() =>
+  import("./components/SessionPickerModal").then((m) => ({ default: m.SessionPickerModal }))
+);
+const ConfirmKillModal = lazy(() =>
+  import("./components/ConfirmKillModal").then((m) => ({ default: m.ConfirmKillModal }))
+);
+const CongratsModal = lazy(() =>
+  import("./components/CongratsModal").then((m) => ({ default: m.CongratsModal }))
+);
 
 type Tab = "dashboard" | "profiles" | "apps" | "settings" | "stats";
 
@@ -134,7 +150,29 @@ export default function App() {
       phase === "break_running" ||
       snapshot.state?.pending_config_remaining_secs != null;
     if (!ticking) return;
-    const timer = setInterval(refresh, 1000);
+
+    const tick = async () => {
+      if (!snapshot.daemon_connected) {
+        await refresh();
+        return;
+      }
+      const live = await getLiveState().catch(() => null);
+      if (!live) {
+        await refresh();
+        return;
+      }
+      if (
+        prevPhaseRef.current === "flow_running" &&
+        live.flow_phase !== "flow_running" &&
+        live.last_completed_summary?.completed
+      ) {
+        showCongratsOnce(live.last_completed_summary);
+      }
+      prevPhaseRef.current = live.flow_phase;
+      setSnapshot((cur) => (cur ? { ...cur, daemon_connected: true, state: live } : cur));
+    };
+
+    const timer = setInterval(tick, 1000);
     return () => clearInterval(timer);
   }, [
     snapshot?.daemon_connected,
@@ -230,12 +268,15 @@ export default function App() {
 
   if (snapshot.picker_mode) {
     return (
-      <SessionPickerModal
-        config={snapshot.config}
-        standalone
-        onCancel={() => closeApp()}
-        onConfirm={handleConfirmSessionPicker}
-      />
+      <Suspense fallback={null}>
+        <SessionPickerModal
+          config={snapshot.config}
+          initialFlowMinutes={effectiveMinutes}
+          standalone
+          onCancel={() => closeApp()}
+          onConfirm={handleConfirmSessionPicker}
+        />
+      </Suspense>
     );
   }
 
@@ -291,103 +332,111 @@ export default function App() {
 
       <main className="flex-1 overflow-y-auto p-6">
         <div className="mx-auto max-w-4xl">
-          {tab === "dashboard" && (
-            <DashboardView
-              daemonConnected={snapshot.daemon_connected}
-              startingDaemon={startingDaemon}
-              daemonError={daemonError}
-              state={snapshot.state}
-              config={snapshot.config}
-              selectedMinutes={effectiveMinutes}
-              onChangeMinutes={(mins) => setCustomMinutes(mins)}
-              onStartDaemon={handleStartDaemon}
-              onOpenPicker={() => setShowPicker(true)}
-              onPauseOrResume={() => {
-                const phase = snapshot.state?.flow_phase;
-                handleAction({
-                  type: phase === "flow_running" ? "pause_flow" : "resume_flow",
-                });
-              }}
-              onStartBreak={() => handleAction({ type: "start_break" }, "Break started — apps unlocked")}
-              onKillSession={() => setShowKillConfirm(true)}
-              onPopOutTimer={() => showFlowTimer(false)}
-              onSwitchProfile={(profile_id) =>
-                handleAction({ type: "switch_profile", profile_id })
-              }
-            />
-          )}
-
-          {tab === "profiles" && (
-            <ProfilesView
-              config={snapshot.config}
-              onSaveConfig={handleSaveConfig}
-              onJumpToAppsPicker={(profileId, slotIndex) => {
-                setTargetSlot({ profileId, slotIndex });
-                setTab("apps");
-              }}
-            />
-          )}
-
-          {tab === "apps" && (
-            <AppsView
-              config={snapshot.config}
-              daemonConnected={snapshot.daemon_connected}
-              targetSlot={targetSlot}
-              onSaveConfig={handleSaveConfig}
-            />
-          )}
-
-          {tab === "settings" && (
-            <SettingsView
-              config={snapshot.config}
-              autostart={snapshot.state?.autostart ?? snapshot.config.session.autostart}
-              onSaveConfig={handleSaveConfig}
-              onToggleAutostart={async (enabled) => {
-                if (snapshot.daemon_connected) {
-                  await handleAction({ type: "set_autostart", enabled });
-                } else {
-                  await handleSaveConfig({
-                    ...snapshot.config,
-                    session: { ...snapshot.config.session, autostart: enabled },
+          <Suspense
+            fallback={
+              <div className="py-12 text-center text-xs text-zinc-500">Loading view...</div>
+            }
+          >
+            {tab === "dashboard" && (
+              <DashboardView
+                daemonConnected={snapshot.daemon_connected}
+                startingDaemon={startingDaemon}
+                daemonError={daemonError}
+                state={snapshot.state}
+                config={snapshot.config}
+                selectedMinutes={effectiveMinutes}
+                onChangeMinutes={(mins) => setCustomMinutes(mins)}
+                onStartDaemon={handleStartDaemon}
+                onOpenPicker={() => setShowPicker(true)}
+                onPauseOrResume={() => {
+                  const phase = snapshot.state?.flow_phase;
+                  handleAction({
+                    type: phase === "flow_running" ? "pause_flow" : "resume_flow",
                   });
+                }}
+                onStartBreak={() => handleAction({ type: "start_break" }, "Break started — apps unlocked")}
+                onKillSession={() => setShowKillConfirm(true)}
+                onPopOutTimer={() => showFlowTimer(false)}
+                onSwitchProfile={(profile_id) =>
+                  handleAction({ type: "switch_profile", profile_id })
                 }
-              }}
-            />
-          )}
+              />
+            )}
 
-          {tab === "stats" && (
-            <StatsView
-              initialStats={snapshot.stats}
-              dataDir={snapshot.data_dir}
-              onToast={showToast}
-            />
-          )}
+            {tab === "profiles" && (
+              <ProfilesView
+                config={snapshot.config}
+                onSaveConfig={handleSaveConfig}
+                onJumpToAppsPicker={(profileId, slotIndex) => {
+                  setTargetSlot({ profileId, slotIndex });
+                  setTab("apps");
+                }}
+              />
+            )}
+
+            {tab === "apps" && (
+              <AppsView
+                config={snapshot.config}
+                daemonConnected={snapshot.daemon_connected}
+                targetSlot={targetSlot}
+                onSaveConfig={handleSaveConfig}
+              />
+            )}
+
+            {tab === "settings" && (
+              <SettingsView
+                config={snapshot.config}
+                autostart={snapshot.state?.autostart ?? snapshot.config.session.autostart}
+                onSaveConfig={handleSaveConfig}
+                onToggleAutostart={async (enabled) => {
+                  if (snapshot.daemon_connected) {
+                    await handleAction({ type: "set_autostart", enabled });
+                  } else {
+                    await handleSaveConfig({
+                      ...snapshot.config,
+                      session: { ...snapshot.config.session, autostart: enabled },
+                    });
+                  }
+                }}
+              />
+            )}
+
+            {tab === "stats" && (
+              <StatsView
+                initialStats={snapshot.stats}
+                dataDir={snapshot.data_dir}
+                onToast={showToast}
+              />
+            )}
+          </Suspense>
         </div>
       </main>
 
-      {showPicker && (
-        <SessionPickerModal
-          config={snapshot.config}
-          initialFlowMinutes={effectiveMinutes}
-          onCancel={() => setShowPicker(false)}
-          onConfirm={handleConfirmSessionPicker}
+      <Suspense fallback={null}>
+        {showPicker && (
+          <SessionPickerModal
+            config={snapshot.config}
+            initialFlowMinutes={effectiveMinutes}
+            onCancel={() => setShowPicker(false)}
+            onConfirm={handleConfirmSessionPicker}
+          />
+        )}
+
+        <ConfirmKillModal
+          open={showKillConfirm}
+          onCancel={() => setShowKillConfirm(false)}
+          onConfirm={handleConfirmedKillSession}
         />
-      )}
 
-      <ConfirmKillModal
-        open={showKillConfirm}
-        onCancel={() => setShowKillConfirm(false)}
-        onConfirm={handleConfirmedKillSession}
-      />
-
-      <CongratsModal
-        summary={congratsSummary}
-        onClose={() => setCongratsSummary(null)}
-        onViewStats={() => {
-          setCongratsSummary(null);
-          setTab("stats");
-        }}
-      />
+        <CongratsModal
+          summary={congratsSummary}
+          onClose={() => setCongratsSummary(null)}
+          onViewStats={() => {
+            setCongratsSummary(null);
+            setTab("stats");
+          }}
+        />
+      </Suspense>
 
       {toast && (
         <div className="fixed bottom-4 right-4 rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2.5 text-xs text-zinc-100 shadow-xl">

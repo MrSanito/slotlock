@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  DaemonStatePayload,
   OpenWindow,
   PeriodStatsSummary,
   RunningApp,
@@ -7,6 +8,10 @@ import type {
   StatsGranularity,
   UiSnapshot,
 } from "./types";
+
+export async function getLiveState(): Promise<DaemonStatePayload | null> {
+  return invoke<DaemonStatePayload | null>("get_live_state");
+}
 
 export async function getSnapshot(): Promise<UiSnapshot> {
   return invoke<UiSnapshot>("get_snapshot");

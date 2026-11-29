@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { exportHistoryBackup, queryStats } from "../api";
 import type { PeriodBucket, PeriodStatsSummary, StatsGranularity } from "../types";
+import { formatDuration } from "../utils/format";
 
 interface Props {
   initialStats: PeriodStatsSummary;
@@ -42,13 +43,6 @@ const METRIC_TABS: { id: StatsMetric; label: string }[] = [
   { id: "minutes", label: "Minutes" },
   { id: "sessions", label: "Sessions" },
 ];
-
-function formatDuration(mins: number): string {
-  if (mins < 60) return `${mins}m`;
-  const h = Math.floor(mins / 60);
-  const m = mins % 60;
-  return m > 0 ? `${h}h ${m}m` : `${h}h`;
-}
 
 interface CustomTooltipProps {
   active?: boolean;

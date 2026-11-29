@@ -2,23 +2,16 @@ import { useEffect, useRef, useState } from "react";
 import { emit } from "@tauri-apps/api/event";
 import { BarChart3, Coffee, MoreVertical, Pause, Play, RotateCcw, Square } from "lucide-react";
 import {
-  getSnapshot,
+  getLiveState,
   hideFlowTimer,
   sendDaemonAction,
   showMainWindow,
 } from "../api";
-import type { UiSnapshot } from "../types";
-
-function fmtTimer(totalSecs: number): string {
-  const s = Math.max(0, Math.floor(totalSecs));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const rem = s % 60;
-  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
-}
+import type { DaemonStatePayload } from "../types";
+import { formatHMS } from "../utils/format";
 
 export function FlowTimerWidget() {
-  const [snap, setSnap] = useState<UiSnapshot | null>(null);
+  const [st, setSt] = useState<DaemonStatePayload | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmKill, setConfirmKill] = useState(false);
   const prevPhaseRef = useRef<string | undefined>(undefined);
@@ -26,11 +19,12 @@ export function FlowTimerWidget() {
 
   const refresh = async () => {
     try {
-      const next = await getSnapshot();
-      setSnap(next);
+      const next = await getLiveState();
+      if (!next) return;
+      setSt(next);
 
-      const nextPhase = next.state?.flow_phase;
-      const summary = next.state?.last_completed_summary;
+      const nextPhase = next.flow_phase;
+      const summary = next.last_completed_summary;
       if (
         prevPhaseRef.current === "flow_running" &&
         nextPhase !== "flow_running" &&
@@ -54,9 +48,8 @@ export function FlowTimerWidget() {
     return () => clearInterval(id);
   }, []);
 
-  const st = snap?.state;
   const phase = st?.flow_phase ?? "idle";
-  const defaultFlowSecs = ((snap?.config.session.flow_minutes ?? st?.flow_minutes ?? 25) || 25) * 60;
+  const defaultFlowSecs = ((st?.flow_minutes ?? 30) || 30) * 60;
 
   let displaySecs = defaultFlowSecs;
   if (phase === "flow_running" || phase === "flow_paused") {
@@ -98,9 +91,9 @@ export function FlowTimerWidget() {
   const handleConfirmKill = async () => {
     setConfirmKill(false);
     await sendDaemonAction({ type: "force_end_session" });
-    const next = await getSnapshot().catch(() => null);
-    if (next) setSnap(next);
-    const summary = next?.state?.last_completed_summary;
+    const next = await getLiveState().catch(() => null);
+    if (next) setSt(next);
+    const summary = next?.last_completed_summary;
     if (summary) {
       lastSummaryIdRef.current = summary.flow_id;
       await emit("flow-summary", summary);
@@ -196,7 +189,7 @@ export function FlowTimerWidget() {
             data-tauri-drag-region
             className="text-[33px] font-semibold leading-none tracking-tight text-zinc-950 tabular-nums"
           >
-            {fmtTimer(displaySecs)}
+            {formatHMS(displaySecs)}
           </div>
           <div className="mt-1.5 flex items-center gap-1.5">
             {[0, 1, 2, 3].map((dot) => {

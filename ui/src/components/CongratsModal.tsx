@@ -2,19 +2,12 @@ import { useEffect, useState } from "react";
 import { AppWindow, BarChart3, Clock, ShieldCheck, Sparkles, Trophy, X } from "lucide-react";
 import { getAppIcons } from "../api";
 import type { CompletedFlowSummary } from "../types";
+import { formatHMS } from "../utils/format";
 
 interface Props {
   summary: CompletedFlowSummary | null;
   onClose: () => void;
   onViewStats: () => void;
-}
-
-function fmtHMS(totalSecs: number): string {
-  const s = Math.max(0, Math.floor(totalSecs));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const r = s % 60;
-  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
 }
 
 export function CongratsModal({ summary, onClose, onViewStats }: Props) {
@@ -75,7 +68,7 @@ export function CongratsModal({ summary, onClose, onViewStats }: Props) {
               Time Focused
             </div>
             <div className="mt-1 text-base font-semibold text-zinc-100 tabular-nums">
-              {fmtHMS(summary.duration_secs)}
+              {formatHMS(summary.duration_secs)}
             </div>
             <div className="text-[11px] text-zinc-500">{mins} minute(s)</div>
           </div>

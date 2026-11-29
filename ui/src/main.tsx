@@ -1,8 +1,11 @@
-import React from "react";
+import React, { Suspense, lazy } from "react";
 import ReactDOM from "react-dom/client";
-import App from "./App";
-import { FlowTimerWidget } from "./components/FlowTimerWidget";
 import "./index.css";
+
+const App = lazy(() => import("./App"));
+const FlowTimerWidget = lazy(() =>
+  import("./components/FlowTimerWidget").then((m) => ({ default: m.FlowTimerWidget }))
+);
 
 const params = new URLSearchParams(window.location.search);
 const isTimerWindow = params.get("window") === "timer";
@@ -19,6 +22,8 @@ if (isTimerWindow) {
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    {isTimerWindow ? <FlowTimerWidget /> : <App />}
+    <Suspense fallback={null}>
+      {isTimerWindow ? <FlowTimerWidget /> : <App />}
+    </Suspense>
   </React.StrictMode>
 );

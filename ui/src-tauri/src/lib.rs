@@ -39,6 +39,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 static PICKER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DAEMON_SPAWN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiRunningApp {
@@ -670,6 +671,11 @@ fn spawn_daemon_if_needed() -> Result<bool, String> {
 }
 
 #[tauri::command]
+fn get_live_state() -> Option<Value> {
+    call_pipe(json!({ "type": "get_state" })).ok()
+}
+
+#[tauri::command]
 fn get_snapshot() -> Result<UiSnapshot, String> {
     let dir = data_dir()?;
     let dir_str = dir.display().to_string();
@@ -939,26 +945,44 @@ fn try_extract_uwp_logo_data_url(exe_path: &str) -> Option<String> {
 }
 
 fn extract_exe_icon_data_url(exe_path: &str) -> Option<String> {
-    if let Some(uwp) = try_extract_uwp_logo_data_url(exe_path) {
-        return Some(uwp);
+    let key = exe_path.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
     }
-    let wide = to_wide_null(exe_path);
-    unsafe {
-        let mut shfi = SHFILEINFOW::default();
-        let res = SHGetFileInfoW(
-            PCWSTR(wide.as_ptr()),
-            windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
-            Some(&mut shfi),
-            size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON,
-        );
-        if res == 0 || shfi.hIcon.0.is_null() {
-            return None;
+    let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(&key) {
+            return cached.clone();
         }
-        let data_url = hicon_to_png_data_url(shfi.hIcon);
-        let _ = DestroyIcon(shfi.hIcon);
-        data_url
     }
+
+    let extracted = try_extract_uwp_logo_data_url(exe_path).or_else(|| {
+        let wide = to_wide_null(exe_path);
+        unsafe {
+            let mut shfi = SHFILEINFOW::default();
+            let res = SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+                Some(&mut shfi),
+                size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
+            );
+            if res == 0 || shfi.hIcon.0.is_null() {
+                return None;
+            }
+            let data_url = hicon_to_png_data_url(shfi.hIcon);
+            let _ = DestroyIcon(shfi.hIcon);
+            data_url
+        }
+    });
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(key, extracted.clone());
+    }
+    extracted
 }
 
 #[tauri::command]
@@ -1374,6 +1398,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            get_live_state,
             get_snapshot,
             query_stats,
             send_daemon_action,

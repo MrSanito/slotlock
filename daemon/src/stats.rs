@@ -205,15 +205,29 @@ pub fn recover_orphaned_checkpoint(data_dir: &Path) {
     let _ = fs::remove_file(&path);
 }
 
+fn legacy_migrated_stamp_path(data_dir: &Path) -> PathBuf {
+    history_dir(data_dir).join(".legacy_migrated")
+}
+
 /// Idempotently imports any legacy `events.jsonl` records into `history/focus_ledger.jsonl`
-/// so historical work before the Flow upgrade is preserved permanently.
+/// once per `events.jsonl` size so historical work is preserved without per-query disk scans.
 pub fn migrate_legacy_events(data_dir: &Path) {
     let leg_path = legacy_events_path(data_dir);
+    let Ok(meta) = fs::metadata(&leg_path) else {
+        return;
+    };
+    let sig = format!("{}", meta.len());
+    let stamp = legacy_migrated_stamp_path(data_dir);
+    if fs::read_to_string(&stamp).ok().as_deref() == Some(sig.as_str()) {
+        return;
+    }
+
     let Ok(raw) = fs::read_to_string(&leg_path) else {
         return;
     };
     let existing = load_ledger(data_dir);
-    let known_ids: HashSet<String> = existing.into_iter().map(|r| r.id).collect();
+    let mut known_ids: HashSet<String> = existing.into_iter().map(|r| r.id).collect();
+    let mut new_records = Vec::new();
 
     let mut open_start: Option<(u64, String)> = None;
     for (idx, line) in raw.lines().enumerate() {
@@ -233,54 +247,66 @@ pub fn migrate_legacy_events(data_dir: &Path) {
             } => {
                 if let Some((start, pid)) = open_start.take() {
                     let id = format!("legacy_flow_{}_{}", start, ts);
-                    if !known_ids.contains(&id) {
-                        append_ledger_record(
-                            data_dir,
-                            &LedgerRecord {
-                                schema_version: LEDGER_SCHEMA_VERSION,
-                                id,
-                                kind: LedgerKind::Flow,
-                                started_at: start,
-                                ended_at: ts,
-                                duration_secs: ts.saturating_sub(start),
-                                planned_secs: 0,
-                                completed: !early_exit,
-                                profile_id: if profile_id.is_empty() { pid } else { profile_id },
-                                local_date: format_local_date(start),
-                                local_hour: local_hour(start),
-                                app: String::new(),
-                                reason: String::new(),
-                            },
-                        );
+                    if known_ids.insert(id.clone()) {
+                        new_records.push(LedgerRecord {
+                            schema_version: LEDGER_SCHEMA_VERSION,
+                            id,
+                            kind: LedgerKind::Flow,
+                            started_at: start,
+                            ended_at: ts,
+                            duration_secs: ts.saturating_sub(start),
+                            planned_secs: 0,
+                            completed: !early_exit,
+                            profile_id: if profile_id.is_empty() { pid } else { profile_id },
+                            local_date: format_local_date(start),
+                            local_hour: local_hour(start),
+                            app: String::new(),
+                            reason: String::new(),
+                        });
                     }
                 }
             }
             LegacyEvent::Block { ts, app, reason } => {
                 let id = format!("legacy_block_{}_{}", ts, idx);
-                if !known_ids.contains(&id) {
-                    append_ledger_record(
-                        data_dir,
-                        &LedgerRecord {
-                            schema_version: LEDGER_SCHEMA_VERSION,
-                            id,
-                            kind: LedgerKind::Block,
-                            started_at: ts,
-                            ended_at: ts,
-                            duration_secs: 0,
-                            planned_secs: 0,
-                            completed: false,
-                            profile_id: String::new(),
-                            local_date: format_local_date(ts),
-                            local_hour: local_hour(ts),
-                            app,
-                            reason,
-                        },
-                    );
+                if known_ids.insert(id.clone()) {
+                    new_records.push(LedgerRecord {
+                        schema_version: LEDGER_SCHEMA_VERSION,
+                        id,
+                        kind: LedgerKind::Block,
+                        started_at: ts,
+                        ended_at: ts,
+                        duration_secs: 0,
+                        planned_secs: 0,
+                        completed: false,
+                        profile_id: String::new(),
+                        local_date: format_local_date(ts),
+                        local_hour: local_hour(ts),
+                        app,
+                        reason,
+                    });
                 }
             }
             LegacyEvent::Other => {}
         }
     }
+
+    if !new_records.is_empty() {
+        let dir = history_dir(data_dir);
+        let _ = fs::create_dir_all(&dir);
+        let path = ledger_path(data_dir);
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+            for rec in &new_records {
+                if let Ok(line) = serde_json::to_string(rec) {
+                    let _ = writeln!(file, "{}", line);
+                }
+            }
+            let _ = file.sync_data();
+        }
+        let _ = fs::copy(&path, ledger_backup_path(data_dir));
+    } else {
+        let _ = fs::create_dir_all(history_dir(data_dir));
+    }
+    let _ = fs::write(stamp, sig);
 }
 
 pub fn load_ledger(data_dir: &Path) -> Vec<LedgerRecord> {

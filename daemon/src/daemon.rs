@@ -1353,6 +1353,29 @@ impl DaemonRuntime {
             return;
         };
 
+        // Fast-path protected system/Docker/devtool windows without expensive desktop enumeration.
+        if is_protected_system_or_devtool(&exe_name, Some(&exe_path))
+            || is_always_allowed(&self.config, &exe_name)
+        {
+            self.record_allowed_window_app(&exe_name, Some(&exe_path));
+            return;
+        }
+
+        // Fast-path explicit picker mode without enumerating desktop windows.
+        if self.session_strict_allowed_only {
+            let norm = normalize_exe_name(&exe_name);
+            let allowed = self
+                .session_temp_free_apps
+                .iter()
+                .any(|a| normalize_exe_name(a) == norm);
+            if allowed {
+                self.record_allowed_window_app(&exe_name, Some(&exe_path));
+            } else if !self.in_flight_close.contains(&hwnd_raw) {
+                self.enforce_denial(hwnd_raw, &exe_name, &Reason::NotInProfile);
+            }
+            return;
+        }
+
         let windows = win::enumerate_windows();
         let live = LiveState::from_windows(&windows);
         let now_ms = self.now_ms();

@@ -12,6 +12,7 @@ import {
   Zap,
 } from "lucide-react";
 import type { DaemonStatePayload, SlotLockConfig } from "../types";
+import { formatHMS } from "../utils/format";
 
 interface Props {
   daemonConnected: boolean;
@@ -28,14 +29,6 @@ interface Props {
   onKillSession: () => void;
   onPopOutTimer: () => void;
   onSwitchProfile: (id: string) => void;
-}
-
-function fmtTimer(secs: number): string {
-  const s = Math.max(0, Math.floor(secs));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const r = s % 60;
-  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
 }
 
 export function DashboardView({
@@ -126,7 +119,7 @@ export function DashboardView({
           <div className="flex items-center gap-4">
             <div className="text-right">
               <div className="text-3xl font-semibold tracking-tight text-zinc-100 tabular-nums">
-                {fmtTimer(displaySecs)}
+                {formatHMS(displaySecs)}
               </div>
               <div className="mt-1 flex items-center justify-end gap-1.5">
                 {[0, 1, 2, 3].map((dot) => (

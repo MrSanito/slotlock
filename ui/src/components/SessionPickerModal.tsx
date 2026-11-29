@@ -34,6 +34,76 @@ function norm(exe: string): string {
   return exe.trim().toLowerCase();
 }
 
+interface PickerRowStatus {
+  kept: boolean;
+  typeLabel: string;
+  typeTone: "emerald" | "sky" | "zinc" | "rose";
+  locked: boolean;
+}
+
+function PickerWindowRow({
+  win,
+  status,
+  onToggle,
+}: {
+  win: OpenWindow;
+  status: PickerRowStatus;
+  onToggle: () => void;
+}) {
+  const toneClass = !status.kept
+    ? "text-rose-400"
+    : status.locked
+    ? "text-zinc-400"
+    : "text-emerald-400";
+
+  return (
+    <label
+      className={`grid grid-cols-[1fr_auto] items-center gap-4 px-4 py-2.5 transition ${
+        status.locked ? "cursor-default" : "cursor-pointer hover:bg-zinc-800/40"
+      }`}
+    >
+      <div className="flex min-w-0 items-center gap-3">
+        {win.icon_data_url ? (
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-zinc-200/15 ring-1 ring-white/15 p-1.5">
+            <img src={win.icon_data_url} alt="" className="h-full w-full object-contain" />
+          </div>
+        ) : (
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-zinc-800/90 ring-1 ring-white/10 text-zinc-400">
+            <AppWindow className="h-4 w-4" />
+          </div>
+        )}
+        <div className="min-w-0 flex-1">
+          <p
+            className={`truncate text-sm font-medium ${
+              status.kept ? "text-zinc-100" : "text-zinc-200"
+            }`}
+          >
+            {win.title || win.exe_name}
+          </p>
+          <p className="mt-0.5 truncate text-xs text-zinc-400">
+            <span className="font-mono text-zinc-300">{win.exe_name}</span>{" "}
+            <span className={toneClass}>({status.typeLabel})</span>
+          </p>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-end pl-3">
+        <input
+          type="checkbox"
+          checked={status.kept}
+          disabled={status.locked}
+          onChange={() => {
+            if (!status.locked) onToggle();
+          }}
+          className={`h-5 w-5 rounded border-zinc-600 accent-emerald-500 ${
+            status.locked ? "cursor-not-allowed opacity-55" : "cursor-pointer"
+          }`}
+        />
+      </div>
+    </label>
+  );
+}
+
 export function SessionPickerModal({
   config,
   initialFlowMinutes,
@@ -351,61 +421,12 @@ export function SessionPickerModal({
                   ) : (
                     <div className="divide-y divide-zinc-800/60">
                       {selectedRows.map(({ win, status }) => (
-                        <label
+                        <PickerWindowRow
                           key={win.hwnd}
-                          className={`grid grid-cols-[1fr_auto] items-center gap-4 px-4 py-2.5 transition ${
-                            status.locked
-                              ? "cursor-default"
-                              : "cursor-pointer hover:bg-zinc-800/40"
-                          }`}
-                        >
-                          <div className="flex min-w-0 items-center gap-3">
-                            {win.icon_data_url ? (
-                              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-zinc-200/15 ring-1 ring-white/15 p-1.5">
-                                <img
-                                  src={win.icon_data_url}
-                                  alt=""
-                                  className="h-full w-full object-contain"
-                                />
-                              </div>
-                            ) : (
-                              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-zinc-800/90 ring-1 ring-white/10 text-zinc-400">
-                                <AppWindow className="h-4 w-4" />
-                              </div>
-                            )}
-                            <div className="min-w-0 flex-1">
-                              <p className="truncate text-sm font-medium text-zinc-100">
-                                {win.title || win.exe_name}
-                              </p>
-                              <p className="mt-0.5 truncate text-xs text-zinc-400">
-                                <span className="font-mono text-zinc-300">{win.exe_name}</span>{" "}
-                                <span
-                                  className={
-                                    status.locked ? "text-zinc-400" : "text-emerald-400"
-                                  }
-                                >
-                                  ({status.typeLabel})
-                                </span>
-                              </p>
-                            </div>
-                          </div>
-
-                          <div className="flex items-center justify-end pl-3">
-                            <input
-                              type="checkbox"
-                              checked={true}
-                              disabled={status.locked}
-                              onChange={() => {
-                                if (!status.locked) toggleWindowSelection(win.hwnd);
-                              }}
-                              className={`h-5 w-5 rounded border-zinc-600 accent-emerald-500 ${
-                                status.locked
-                                  ? "cursor-not-allowed opacity-55"
-                                  : "cursor-pointer"
-                              }`}
-                            />
-                          </div>
-                        </label>
+                          win={win}
+                          status={status}
+                          onToggle={() => toggleWindowSelection(win.hwnd)}
+                        />
                       ))}
                     </div>
                   )}
@@ -438,44 +459,12 @@ export function SessionPickerModal({
                   ) : (
                     <div className="divide-y divide-zinc-800/60">
                       {deselectedRows.map(({ win, status }) => (
-                        <label
+                        <PickerWindowRow
                           key={win.hwnd}
-                          className="grid grid-cols-[1fr_auto] items-center gap-4 px-4 py-2.5 cursor-pointer hover:bg-zinc-800/40 transition"
-                        >
-                          <div className="flex min-w-0 items-center gap-3">
-                            {win.icon_data_url ? (
-                              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-zinc-200/15 ring-1 ring-white/15 p-1.5">
-                                <img
-                                  src={win.icon_data_url}
-                                  alt=""
-                                  className="h-full w-full object-contain"
-                                />
-                              </div>
-                            ) : (
-                              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-zinc-800/90 ring-1 ring-white/10 text-zinc-400">
-                                <AppWindow className="h-4 w-4" />
-                              </div>
-                            )}
-                            <div className="min-w-0 flex-1">
-                              <p className="truncate text-sm font-medium text-zinc-200">
-                                {win.title || win.exe_name}
-                              </p>
-                              <p className="mt-0.5 truncate text-xs text-zinc-400">
-                                <span className="font-mono text-zinc-300">{win.exe_name}</span>{" "}
-                                <span className="text-rose-400">({status.typeLabel})</span>
-                              </p>
-                            </div>
-                          </div>
-
-                          <div className="flex items-center justify-end pl-3">
-                            <input
-                              type="checkbox"
-                              checked={false}
-                              onChange={() => toggleWindowSelection(win.hwnd)}
-                              className="h-5 w-5 rounded border-zinc-600 accent-emerald-500 cursor-pointer"
-                            />
-                          </div>
-                        </label>
+                          win={win}
+                          status={status}
+                          onToggle={() => toggleWindowSelection(win.hwnd)}
+                        />
                       ))}
                     </div>
                   )}
