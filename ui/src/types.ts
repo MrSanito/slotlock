@@ -111,6 +111,14 @@ export interface OpenWindow {
   is_protected_devtool?: boolean;
 }
 
+export interface InstalledApp {
+  exe_name: string;
+  display_name: string;
+  exe_path: string;
+  icon_data_url?: string | null;
+  is_protected_devtool?: boolean;
+}
+
 export interface PeriodBucket {
   label: string;
   sub_label: string;

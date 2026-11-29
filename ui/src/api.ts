@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   DaemonStatePayload,
+  InstalledApp,
   OpenWindow,
   PeriodStatsSummary,
   RunningApp,
@@ -42,6 +43,10 @@ export async function listRunningApps(): Promise<RunningApp[]> {
 
 export async function listOpenWindows(): Promise<OpenWindow[]> {
   return invoke<OpenWindow[]>("list_open_windows");
+}
+
+export async function listInstalledApps(forceRefresh = false): Promise<InstalledApp[]> {
+  return invoke<InstalledApp[]>("list_installed_apps", { forceRefresh });
 }
 
 export async function startDaemon(): Promise<void> {

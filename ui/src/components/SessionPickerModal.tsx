@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { AppWindow, Lock, RefreshCw, Search, X } from "lucide-react";
-import { listOpenWindows } from "../api";
-import type { OpenWindow, SlotLockConfig } from "../types";
+import { listInstalledApps, listOpenWindows } from "../api";
+import type { SlotLockConfig } from "../types";
 
 interface Props {
   config: SlotLockConfig;
@@ -16,6 +16,17 @@ interface Props {
     flowMinutes: number;
     strictAllowedOnly: boolean;
   }) => Promise<void>;
+}
+
+interface PickerItem {
+  key: string;
+  exe_name: string;
+  norm_exe: string;
+  primary_title: string;
+  icon_data_url?: string | null;
+  is_running: boolean;
+  hwnds: number[];
+  is_protected_devtool: boolean;
 }
 
 const HIDDEN_PICKER_EXES = new Set([
@@ -37,16 +48,15 @@ function norm(exe: string): string {
 interface PickerRowStatus {
   kept: boolean;
   typeLabel: string;
-  typeTone: "emerald" | "sky" | "zinc" | "rose";
   locked: boolean;
 }
 
-function PickerWindowRow({
-  win,
+function PickerAppRow({
+  item,
   status,
   onToggle,
 }: {
-  win: OpenWindow;
+  item: PickerItem;
   status: PickerRowStatus;
   onToggle: () => void;
 }) {
@@ -63,9 +73,9 @@ function PickerWindowRow({
       }`}
     >
       <div className="flex min-w-0 items-center gap-3">
-        {win.icon_data_url ? (
+        {item.icon_data_url ? (
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-zinc-200/15 ring-1 ring-white/15 p-1.5">
-            <img src={win.icon_data_url} alt="" className="h-full w-full object-contain" />
+            <img src={item.icon_data_url} alt="" className="h-full w-full object-contain" />
           </div>
         ) : (
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-zinc-800/90 ring-1 ring-white/10 text-zinc-400">
@@ -73,15 +83,22 @@ function PickerWindowRow({
           </div>
         )}
         <div className="min-w-0 flex-1">
-          <p
-            className={`truncate text-sm font-medium ${
-              status.kept ? "text-zinc-100" : "text-zinc-200"
-            }`}
-          >
-            {win.title || win.exe_name}
-          </p>
+          <div className="flex items-center gap-2 min-w-0">
+            <p
+              className={`truncate text-sm font-medium ${
+                status.kept ? "text-zinc-100" : "text-zinc-200"
+              }`}
+            >
+              {item.primary_title}
+            </p>
+            {item.is_running && (
+              <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                Running
+              </span>
+            )}
+          </div>
           <p className="mt-0.5 truncate text-xs text-zinc-400">
-            <span className="font-mono text-zinc-300">{win.exe_name}</span>{" "}
+            <span className="font-mono text-zinc-300">{item.exe_name}</span>{" "}
             <span className={toneClass}>({status.typeLabel})</span>
           </p>
         </div>
@@ -111,7 +128,7 @@ export function SessionPickerModal({
   onCancel,
   onConfirm,
 }: Props) {
-  const [windows, setWindows] = useState<OpenWindow[]>([]);
+  const [items, setItems] = useState<PickerItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -122,8 +139,8 @@ export function SessionPickerModal({
     ![30, 60, 90].includes(defaultMins) ? String(defaultMins) : "45"
   );
   const [search, setSearch] = useState("");
-  // Start EMPTY by default so every user app appears in Deselected Apps ready to pick.
-  const [selectedHwnds, setSelectedHwnds] = useState<Set<number>>(new Set());
+  // Store normalized exe names so both open apps AND future-launched installed apps stay allowed.
+  const [selectedExes, setSelectedExes] = useState<Set<string>>(new Set());
 
   const alwaysSet = useMemo(
     () => new Set(config.always_allowed.map(norm)),
@@ -135,15 +152,72 @@ export function SessionPickerModal({
     [config.profiles, profileId]
   );
 
-  const loadWindows = async (resetSelection: boolean) => {
+  const loadApps = async (resetSelection: boolean) => {
     setLoading(true);
     setError(null);
     try {
-      const list = await listOpenWindows();
-      const visible = list.filter((w) => !HIDDEN_PICKER_EXES.has(norm(w.exe_name)));
-      setWindows(visible);
+      const [openWindows, installedApps] = await Promise.all([
+        listOpenWindows(),
+        listInstalledApps(!resetSelection),
+      ]);
+
+      const merged = new Map<string, PickerItem>();
+
+      for (const w of openWindows) {
+        const ne = norm(w.exe_name);
+        if (!ne || HIDDEN_PICKER_EXES.has(ne)) continue;
+        const existing = merged.get(ne);
+        if (existing) {
+          existing.hwnds.push(w.hwnd);
+          if (!existing.icon_data_url && w.icon_data_url) {
+            existing.icon_data_url = w.icon_data_url;
+          }
+        } else {
+          merged.set(ne, {
+            key: ne,
+            exe_name: w.exe_name,
+            norm_exe: ne,
+            primary_title: w.title || w.exe_name.replace(/\.exe$/i, ""),
+            icon_data_url: w.icon_data_url,
+            is_running: true,
+            hwnds: [w.hwnd],
+            is_protected_devtool: Boolean(w.is_protected_devtool),
+          });
+        }
+      }
+
+      for (const app of installedApps) {
+        const ne = norm(app.exe_name);
+        if (!ne || HIDDEN_PICKER_EXES.has(ne)) continue;
+        const existing = merged.get(ne);
+        if (existing) {
+          if (!existing.icon_data_url && app.icon_data_url) {
+            existing.icon_data_url = app.icon_data_url;
+          }
+          existing.is_protected_devtool =
+            existing.is_protected_devtool || Boolean(app.is_protected_devtool);
+        } else {
+          merged.set(ne, {
+            key: ne,
+            exe_name: app.exe_name,
+            norm_exe: ne,
+            primary_title: app.display_name,
+            icon_data_url: app.icon_data_url,
+            is_running: false,
+            hwnds: [],
+            is_protected_devtool: Boolean(app.is_protected_devtool),
+          });
+        }
+      }
+
+      const list = Array.from(merged.values()).sort((a, b) => {
+        if (a.is_running !== b.is_running) return a.is_running ? -1 : 1;
+        return a.primary_title.toLowerCase().localeCompare(b.primary_title.toLowerCase());
+      });
+
+      setItems(list);
       if (resetSelection) {
-        setSelectedHwnds(new Set());
+        setSelectedExes(new Set());
       }
     } catch (e) {
       setError(String(e));
@@ -153,7 +227,7 @@ export function SessionPickerModal({
   };
 
   useEffect(() => {
-    loadWindows(true);
+    loadApps(true);
   }, []);
 
   const findSlotName = (exeName: string): string | null => {
@@ -163,94 +237,92 @@ export function SessionPickerModal({
     return slot ? slot.name : null;
   };
 
-  const toggleWindowSelection = (hwnd: number) => {
-    setSelectedHwnds((prev) => {
+  const toggleExeSelection = (normExe: string) => {
+    setSelectedExes((prev) => {
       const next = new Set(prev);
-      if (next.has(hwnd)) next.delete(hwnd);
-      else next.add(hwnd);
+      if (next.has(normExe)) next.delete(normExe);
+      else next.add(normExe);
       return next;
     });
   };
 
-  const getWindowStatus = (
-    win: OpenWindow
-  ): {
-    kept: boolean;
-    typeLabel: string;
-    typeTone: "emerald" | "sky" | "zinc" | "rose";
-    locked: boolean;
-  } => {
-    const n = norm(win.exe_name);
-    if (win.is_protected_devtool || alwaysSet.has(n)) {
+  const getItemStatus = (item: PickerItem): PickerRowStatus => {
+    if (item.is_protected_devtool || alwaysSet.has(item.norm_exe)) {
       return {
         kept: true,
         typeLabel: "DevTool / System · Protected",
-        typeTone: "zinc",
         locked: true,
       };
     }
 
-    const slotName = findSlotName(win.exe_name);
-    const isChecked = selectedHwnds.has(win.hwnd);
-    if (isChecked) {
+    const slotName = findSlotName(item.exe_name);
+    if (selectedExes.has(item.norm_exe)) {
       return {
         kept: true,
-        typeLabel: slotName ? `${slotName} · Allowed` : "Allowed",
-        typeTone: "emerald",
+        typeLabel: item.is_running
+          ? slotName
+            ? `${slotName} · Allowed`
+            : "Allowed"
+          : "Installed · Won't close if opened",
         locked: false,
       };
     }
 
     return {
       kept: false,
-      typeLabel: slotName ? `${slotName} · Will Close` : "App · Will Close",
-      typeTone: "rose",
+      typeLabel: item.is_running
+        ? slotName
+          ? `${slotName} · Will Close`
+          : "Running · Will Close"
+        : "Installed · Blocked if opened",
       locked: false,
     };
   };
 
-  const filteredWindows = useMemo(() => {
+  const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return windows;
-    return windows.filter(
-      (w) =>
-        w.title.toLowerCase().includes(q) ||
-        w.exe_name.toLowerCase().includes(q)
+    if (!q) return items;
+    return items.filter(
+      (item) =>
+        item.primary_title.toLowerCase().includes(q) ||
+        item.exe_name.toLowerCase().includes(q)
     );
-  }, [windows, search]);
+  }, [items, search]);
 
   const { selectedRows, deselectedRows, userSelectedCount } = useMemo(() => {
-    const selected: { win: OpenWindow; status: ReturnType<typeof getWindowStatus> }[] = [];
-    const deselected: { win: OpenWindow; status: ReturnType<typeof getWindowStatus> }[] = [];
+    const selected: { item: PickerItem; status: PickerRowStatus }[] = [];
+    const deselected: { item: PickerItem; status: PickerRowStatus }[] = [];
     let userPicked = 0;
 
-    for (const w of filteredWindows) {
-      const st = getWindowStatus(w);
+    for (const item of filteredItems) {
+      const st = getItemStatus(item);
       if (st.kept) {
-        selected.push({ win: w, status: st });
+        selected.push({ item, status: st });
         if (!st.locked) userPicked++;
       } else {
-        deselected.push({ win: w, status: st });
+        deselected.push({ item, status: st });
       }
     }
 
     selected.sort((a, b) => Number(a.status.locked) - Number(b.status.locked));
     return { selectedRows: selected, deselectedRows: deselected, userSelectedCount: userPicked };
-  }, [filteredWindows, selectedHwnds, alwaysSet, selectedProfile]);
+  }, [filteredItems, selectedExes, alwaysSet, selectedProfile]);
 
   const handleConfirm = async () => {
     setSubmitting(true);
     try {
-      const keepHwnds = Array.from(selectedHwnds);
-      const allowSet = new Set<string>();
-      for (const hw of keepHwnds) {
-        const w = windows.find((item) => item.hwnd === hw);
-        if (w) allowSet.add(w.exe_name);
+      const allowAppsOnce: string[] = [];
+      const keepHwnds: number[] = [];
+      for (const item of items) {
+        if (selectedExes.has(item.norm_exe)) {
+          allowAppsOnce.push(item.exe_name);
+          keepHwnds.push(...item.hwnds);
+        }
       }
       await onConfirm({
         profileId,
         keepHwnds,
-        allowAppsOnce: Array.from(allowSet),
+        allowAppsOnce,
         newPermanentFreeApps: [],
         flowMinutes,
         strictAllowedOnly: true,
@@ -283,10 +355,10 @@ export function SessionPickerModal({
             </div>
             <div>
               <h2 className="text-base font-semibold text-zinc-100">
-                Select Apps to Keep Open
+                Select Running &amp; Installed Apps
               </h2>
               <p className="text-xs text-zinc-400">
-                All your apps start in Deselected below — check the ones you want to use and they shift up.
+                All running and installed apps start in Deselected below — check any app so it stays open even if launched mid-session.
               </p>
             </div>
           </div>
@@ -367,7 +439,7 @@ export function SessionPickerModal({
                 />
               </div>
               <button
-                onClick={() => loadWindows(false)}
+                onClick={() => loadApps(false)}
                 disabled={loading}
                 className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer"
               >
@@ -387,11 +459,11 @@ export function SessionPickerModal({
 
           {loading ? (
             <div className="py-12 text-center text-sm text-zinc-400">
-              Scanning open desktop apps...
+              Scanning running &amp; installed apps...
             </div>
-          ) : filteredWindows.length === 0 ? (
+          ) : filteredItems.length === 0 ? (
             <div className="py-12 text-center text-sm text-zinc-500">
-              No matching visible windows found.
+              No matching apps found.
             </div>
           ) : (
             <div className="space-y-5">
@@ -420,12 +492,12 @@ export function SessionPickerModal({
                     </div>
                   ) : (
                     <div className="divide-y divide-zinc-800/60">
-                      {selectedRows.map(({ win, status }) => (
-                        <PickerWindowRow
-                          key={win.hwnd}
-                          win={win}
+                      {selectedRows.map(({ item, status }) => (
+                        <PickerAppRow
+                          key={item.key}
+                          item={item}
                           status={status}
-                          onToggle={() => toggleWindowSelection(win.hwnd)}
+                          onToggle={() => toggleExeSelection(item.norm_exe)}
                         />
                       ))}
                     </div>
@@ -433,13 +505,13 @@ export function SessionPickerModal({
                 </div>
               </div>
 
-              {/* Section 2: Deselected Apps (Default for all user apps) */}
+              {/* Section 2: Deselected Apps (Default for all running & installed apps) */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between px-1">
                   <div className="flex items-center gap-2">
                     <span className="h-2 w-2 rounded-full bg-rose-400" />
                     <h3 className="text-xs font-semibold uppercase tracking-wider text-rose-300">
-                      Deselected Apps · Will Close ({deselectedRows.length})
+                      Deselected Apps · Will Close / Block ({deselectedRows.length})
                     </h3>
                   </div>
                   <span className="text-[11px] text-zinc-500">
@@ -454,16 +526,16 @@ export function SessionPickerModal({
                   </div>
                   {deselectedRows.length === 0 ? (
                     <div className="px-4 py-4 text-xs text-zinc-500">
-                      All visible apps have been moved to Selected Apps.
+                      All matching apps are currently allowed.
                     </div>
                   ) : (
                     <div className="divide-y divide-zinc-800/60">
-                      {deselectedRows.map(({ win, status }) => (
-                        <PickerWindowRow
-                          key={win.hwnd}
-                          win={win}
+                      {deselectedRows.map(({ item, status }) => (
+                        <PickerAppRow
+                          key={item.key}
+                          item={item}
                           status={status}
-                          onToggle={() => toggleWindowSelection(win.hwnd)}
+                          onToggle={() => toggleExeSelection(item.norm_exe)}
                         />
                       ))}
                     </div>
@@ -480,7 +552,7 @@ export function SessionPickerModal({
             {selectedRows.length > userSelectedCount
               ? ` (+${selectedRows.length - userSelectedCount} protected)`
               : ""}{" "}
-            · Closing{" "}
+            · Blocked{" "}
             <span className="font-medium text-rose-300">{deselectedRows.length}</span> app(s) ·{" "}
             <span className="font-medium text-zinc-200">{flowMinutes}m</span>
           </p>

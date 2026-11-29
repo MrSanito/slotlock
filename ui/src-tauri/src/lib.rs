@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager, WindowEvent};
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, SYSTEMTIME};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, BITMAPINFO, BITMAPINFOHEADER,
@@ -24,12 +24,22 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
     FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED, STGM_READ,
+};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ,
+};
 use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
-use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
+use windows::Win32::UI::Shell::{
+    IShellLinkW, SHGetFileInfoW, ShellLink, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SLGP_RAWPATH,
+};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
 const PIPE_NAME: &str = r"\\.\pipe\slotlock";
@@ -40,6 +50,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 static PICKER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DAEMON_SPAWN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+static INSTALLED_APPS_CACHE: OnceLock<Mutex<Option<Vec<UiInstalledApp>>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiRunningApp {
@@ -57,6 +68,17 @@ pub struct UiOpenWindow {
     pub exe_name: String,
     pub exe_path: String,
     pub title: String,
+    #[serde(default)]
+    pub icon_data_url: Option<String>,
+    #[serde(default)]
+    pub is_protected_devtool: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiInstalledApp {
+    pub exe_name: String,
+    pub display_name: String,
+    pub exe_path: String,
     #[serde(default)]
     pub icon_data_url: Option<String>,
     #[serde(default)]
@@ -799,6 +821,495 @@ fn list_open_windows() -> Result<Vec<UiOpenWindow>, String> {
     Ok(windows)
 }
 
+fn expand_env_vars_simple(input: &str) -> String {
+    let mut out = input.trim().trim_matches('"').to_string();
+    for var in [
+        "LOCALAPPDATA",
+        "APPDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "SystemRoot",
+        "USERPROFILE",
+    ] {
+        let token = format!("%{}%", var);
+        if let Some(val) = std::env::var_os(var) {
+            let val_str = val.to_string_lossy();
+            // Case-insensitive replace
+            let lower = out.to_ascii_lowercase();
+            let lower_tok = token.to_ascii_lowercase();
+            if let Some(pos) = lower.find(&lower_tok) {
+                let mut rebuilt = String::with_capacity(out.len() + val_str.len());
+                rebuilt.push_str(&out[..pos]);
+                rebuilt.push_str(&val_str);
+                rebuilt.push_str(&out[pos + token.len()..]);
+                out = rebuilt;
+            }
+        }
+    }
+    out
+}
+
+fn is_noisy_picker_app(display_name: &str, exe_name: &str, exe_path: &str) -> bool {
+    let lower_exe = exe_name.trim().to_ascii_lowercase();
+    let lower_disp = display_name.trim().to_ascii_lowercase();
+    let lower_path = exe_path.to_ascii_lowercase().replace('/', "\\");
+
+    if !lower_exe.ends_with(".exe") {
+        return true;
+    }
+
+    const SKIP_EXES: &[&str] = &[
+        "slotlock.exe",
+        "slotlock-ui.exe",
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "conhost.exe",
+        "openconsole.exe",
+        "rundll32.exe",
+        "control.exe",
+        "msiexec.exe",
+        "cleanmgr.exe",
+        "dfrgui.exe",
+        "charmap.exe",
+        "appverif.exe",
+        "wizlink.exe",
+        "amdbugreporttool.exe",
+        "iediag.exe",
+        "iediagcmd.exe",
+        "msoadfsb.exe",
+        "msoasb.exe",
+        "msoxmled.exe",
+        "sdxhelper.exe",
+        "searchhost.exe",
+        "startmenuexperiencehost.exe",
+        "shellhost.exe",
+        "textinputhost.exe",
+        "applicationframehost.exe",
+        "uninstall.exe",
+        "unins000.exe",
+        "setup.exe",
+        "install.exe",
+        "update.exe",
+        "updater.exe",
+        "squirrel.exe",
+    ];
+    if SKIP_EXES.contains(&lower_exe.as_str())
+        || lower_exe.starts_with("unins")
+        || lower_exe.starts_with("setup")
+    {
+        return true;
+    }
+
+    if lower_path.contains("\\windows\\system32\\")
+        || lower_path.contains("\\windows\\syswow64\\")
+        || lower_path.contains("\\windowsapps\\microsoft.vclibs")
+        || lower_path.contains("\\windowsapps\\microsoft.ui.")
+        || lower_path.contains("\\windowsapps\\microsoft.net")
+        || lower_path.contains("videoextension")
+        || lower_path.contains("imageextension")
+        || lower_path.contains("appruntime")
+    {
+        return true;
+    }
+
+    const SKIP_LABEL_PARTS: &[&str] = &[
+        "uninstall",
+        "documentation",
+        "readme",
+        "help",
+        "manual",
+        "bug report",
+        "application verifier",
+        "command prompt",
+        "developer powershell",
+        "wizlink",
+        "adobe offers",
+    ];
+    SKIP_LABEL_PARTS.iter().any(|p| lower_disp.contains(p))
+}
+
+fn collect_lnk_files_recursive(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_lnk_files_recursive(&p, depth + 1, out);
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("lnk"))
+            .unwrap_or(false)
+        {
+            out.push(p);
+        }
+    }
+}
+
+fn resolve_squirrel_target(target_path: &str, args: &str) -> String {
+    let lower = target_path.to_ascii_lowercase();
+    if !lower.ends_with("\\update.exe") {
+        return target_path.to_string();
+    }
+    if let Some(pos) = args.to_ascii_lowercase().find("--processstart") {
+        let rest = args[pos + "--processstart".len()..].trim();
+        let exe_tok = rest
+            .trim_start_matches(['=', ' '])
+            .trim_matches('"')
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches('"');
+        if exe_tok.to_ascii_lowercase().ends_with(".exe") {
+            if let Some(base_dir) = Path::new(target_path).parent() {
+                if let Ok(entries) = fs::read_dir(base_dir) {
+                    for ent in entries.flatten() {
+                        let p = ent.path();
+                        if p.is_dir()
+                            && p.file_name()
+                                .map(|n| n.to_string_lossy().to_ascii_lowercase().starts_with("app-"))
+                                .unwrap_or(false)
+                        {
+                            let candidate = p.join(exe_tok);
+                            if candidate.exists() {
+                                return candidate.display().to_string();
+                            }
+                        }
+                    }
+                }
+                let direct = base_dir.join(exe_tok);
+                if direct.exists() {
+                    return direct.display().to_string();
+                }
+            }
+        }
+    }
+    target_path.to_string()
+}
+
+fn scan_shortcut_apps(map: &mut HashMap<String, (String, String)>) {
+    let mut dirs = Vec::new();
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        dirs.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Some(base) = BaseDirs::new() {
+        dirs.push(base.config_dir().join(r"Microsoft\Windows\Start Menu\Programs"));
+        if let Some(desk) = directories::UserDirs::new().and_then(|u| u.desktop_dir().map(Path::to_path_buf)) {
+            dirs.push(desk);
+        }
+    }
+
+    let mut lnks = Vec::new();
+    for d in dirs {
+        collect_lnk_files_recursive(&d, 0, &mut lnks);
+    }
+    if lnks.is_empty() {
+        return;
+    }
+
+    let resolved: Vec<(String, String)> = std::thread::spawn(move || {
+        let mut results = Vec::new();
+        unsafe {
+            let co_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            if let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) {
+                if let Ok(persist) = link.cast::<IPersistFile>() {
+                    let mut path_buf = vec![0u16; 512];
+                    let mut arg_buf = vec![0u16; 512];
+                    for lnk_path in lnks {
+                        let wide = to_wide_null(&lnk_path.display().to_string());
+                        if persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).is_err() {
+                            continue;
+                        }
+                        path_buf.fill(0);
+                        if link
+                            .GetPath(&mut path_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        let raw_len = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                        if raw_len == 0 {
+                            continue;
+                        }
+                        let raw_target = String::from_utf16_lossy(&path_buf[..raw_len]);
+                        let expanded = expand_env_vars_simple(&raw_target);
+
+                        arg_buf.fill(0);
+                        let _ = link.GetArguments(&mut arg_buf);
+                        let arg_len = arg_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                        let args = String::from_utf16_lossy(&arg_buf[..arg_len]);
+                        let final_target = resolve_squirrel_target(&expanded, &args);
+
+                        if let Some(stem) = lnk_path.file_stem() {
+                            results.push((stem.to_string_lossy().into_owned(), final_target));
+                        }
+                    }
+                }
+            }
+            if co_ok {
+                CoUninitialize();
+            }
+        }
+        results
+    })
+    .join()
+    .unwrap_or_default();
+
+    for (display_name, exe_path) in resolved {
+        if !Path::new(&exe_path).exists() {
+            continue;
+        }
+        let exe_name = Path::new(&exe_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if is_noisy_picker_app(&display_name, &exe_name, &exe_path) {
+            continue;
+        }
+        let key = exe_name.to_ascii_lowercase();
+        map.entry(key).or_insert((display_name, exe_path));
+    }
+}
+
+fn read_reg_string_value(hkey: HKEY, value_name: Option<&str>) -> Option<String> {
+    let wide_val = value_name.map(to_wide_null);
+    let ptr = wide_val
+        .as_ref()
+        .map(|w| PCWSTR(w.as_ptr()))
+        .unwrap_or(PCWSTR::null());
+    let mut val_type = 0u32;
+    let mut byte_len = 0u32;
+    unsafe {
+        if RegQueryValueExW(hkey, ptr, None, Some(&mut val_type), None, Some(&mut byte_len)).is_err()
+            || byte_len < 2
+        {
+            return None;
+        }
+        if val_type != REG_SZ.0 && val_type != REG_EXPAND_SZ.0 {
+            return None;
+        }
+        let mut buf = vec![0u8; byte_len as usize];
+        if RegQueryValueExW(
+            hkey,
+            ptr,
+            None,
+            Some(&mut val_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut byte_len),
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let u16_slice = std::slice::from_raw_parts(buf.as_ptr() as *const u16, (byte_len as usize) / 2);
+        let end = u16_slice.iter().position(|&c| c == 0).unwrap_or(u16_slice.len());
+        Some(String::from_utf16_lossy(&u16_slice[..end]))
+    }
+}
+
+fn scan_reg_app_paths(root: HKEY, map: &mut HashMap<String, (String, String)>) {
+    let sub = to_wide_null(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths");
+    unsafe {
+        let mut parent = HKEY::default();
+        if RegOpenKeyExW(root, PCWSTR(sub.as_ptr()), Some(0), KEY_READ, &mut parent).is_err() {
+            return;
+        }
+        let mut idx = 0u32;
+        let mut name_buf = vec![0u16; 260];
+        loop {
+            let mut len = name_buf.len() as u32;
+            if RegEnumKeyExW(
+                parent,
+                idx,
+                Some(PWSTR(name_buf.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+            {
+                break;
+            }
+            idx += 1;
+            let key_name = String::from_utf16_lossy(&name_buf[..len as usize]);
+            let wide_sub = to_wide_null(&key_name);
+            let mut sub_hkey = HKEY::default();
+            if RegOpenKeyExW(parent, PCWSTR(wide_sub.as_ptr()), Some(0), KEY_READ, &mut sub_hkey).is_ok() {
+                if let Some(raw_path) = read_reg_string_value(sub_hkey, None) {
+                    let exe_path = expand_env_vars_simple(&raw_path);
+                    if Path::new(&exe_path).exists() {
+                        let exe_name = Path::new(&exe_path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| key_name.clone());
+                        let display = exe_name
+                            .strip_suffix(".exe")
+                            .or_else(|| exe_name.strip_suffix(".EXE"))
+                            .unwrap_or(&exe_name)
+                            .to_string();
+                        if !is_noisy_picker_app(&display, &exe_name, &exe_path) {
+                            map.entry(exe_name.to_ascii_lowercase())
+                                .or_insert((display, exe_path));
+                        }
+                    }
+                }
+                let _ = RegCloseKey(sub_hkey);
+            }
+        }
+        let _ = RegCloseKey(parent);
+    }
+}
+
+fn friendly_uwp_name(raw_display: &str, pkg_id: &str, exe_name: &str) -> String {
+    let trimmed = raw_display.trim();
+    if !trimmed.is_empty() && !trimmed.starts_with("ms-resource:") {
+        return trimmed.to_string();
+    }
+    let stem = exe_name
+        .strip_suffix(".exe")
+        .or_else(|| exe_name.strip_suffix(".EXE"))
+        .unwrap_or(exe_name)
+        .replace(".Root", "")
+        .replace(".Desktop", "");
+    if stem.len() >= 3 {
+        return stem;
+    }
+    pkg_id.split('_').next().unwrap_or(pkg_id).to_string()
+}
+
+fn scan_store_packages(map: &mut HashMap<String, (String, String)>) {
+    let sub = to_wide_null(
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+    );
+    unsafe {
+        let mut parent = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut parent,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let mut idx = 0u32;
+        let mut name_buf = vec![0u16; 512];
+        loop {
+            let mut len = name_buf.len() as u32;
+            if RegEnumKeyExW(
+                parent,
+                idx,
+                Some(PWSTR(name_buf.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+            {
+                break;
+            }
+            idx += 1;
+            let pkg_id = String::from_utf16_lossy(&name_buf[..len as usize]);
+            let wide_sub = to_wide_null(&pkg_id);
+            let mut sub_hkey = HKEY::default();
+            if RegOpenKeyExW(parent, PCWSTR(wide_sub.as_ptr()), Some(0), KEY_READ, &mut sub_hkey).is_ok() {
+                if let Some(pkg_root) = read_reg_string_value(sub_hkey, Some("PackageRootFolder")) {
+                    let manifest_path = Path::new(&pkg_root).join("AppxManifest.xml");
+                    if let Ok(xml) = fs::read_to_string(&manifest_path) {
+                        if let Some(pos) = xml.find("Executable=\"") {
+                            let rest = &xml[pos + "Executable=\"".len()..];
+                            if let Some(end) = rest.find('"') {
+                                let exec_rel = rest[..end].trim();
+                                let exe_path_buf = Path::new(&pkg_root).join(exec_rel);
+                                let exe_path = exe_path_buf.display().to_string();
+                                let exe_name = exe_path_buf
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                let raw_disp = xml
+                                    .find("<DisplayName>")
+                                    .and_then(|s| {
+                                        let r = &xml[s + "<DisplayName>".len()..];
+                                        r.find("</DisplayName>").map(|e| &r[..e])
+                                    })
+                                    .unwrap_or("");
+                                let disp = friendly_uwp_name(raw_disp, &pkg_id, &exe_name);
+                                if !is_noisy_picker_app(&disp, &exe_name, &exe_path) {
+                                    map.entry(exe_name.to_ascii_lowercase())
+                                        .or_insert((disp, exe_path));
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = RegCloseKey(sub_hkey);
+            }
+        }
+        let _ = RegCloseKey(parent);
+    }
+}
+
+#[tauri::command]
+fn list_installed_apps(force_refresh: Option<bool>) -> Vec<UiInstalledApp> {
+    let force = force_refresh.unwrap_or(false);
+    let cache = INSTALLED_APPS_CACHE.get_or_init(|| Mutex::new(None));
+    if !force {
+        if let Ok(guard) = cache.lock() {
+            if let Some(cached) = guard.as_ref() {
+                return cached.clone();
+            }
+        }
+    }
+
+    let mut discovered: HashMap<String, (String, String)> = HashMap::new();
+    scan_shortcut_apps(&mut discovered);
+    scan_store_packages(&mut discovered);
+    scan_reg_app_paths(HKEY_CURRENT_USER, &mut discovered);
+    scan_reg_app_paths(HKEY_LOCAL_MACHINE, &mut discovered);
+
+    let mut items: Vec<UiInstalledApp> = discovered
+        .into_values()
+        .map(|(display_name, exe_path)| {
+            let exe_name = Path::new(&exe_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| display_name.clone());
+            let protected = is_protected_devtool_client(&exe_name, &exe_path);
+            let icon = extract_exe_icon_data_url(&exe_path);
+            UiInstalledApp {
+                exe_name,
+                display_name,
+                exe_path,
+                icon_data_url: icon,
+                is_protected_devtool: protected,
+            }
+        })
+        .collect();
+
+    items.sort_by(|a, b| {
+        a.display_name
+            .to_ascii_lowercase()
+            .cmp(&b.display_name.to_ascii_lowercase())
+    });
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(items.clone());
+    }
+    items
+}
+
 #[tauri::command]
 fn start_daemon() -> Result<(), String> {
     let _ = spawn_daemon_if_needed()?;
@@ -1405,6 +1916,7 @@ pub fn run() {
             set_config,
             list_running_apps,
             list_open_windows,
+            list_installed_apps,
             start_daemon,
             export_stats_csv,
             export_history_backup,
