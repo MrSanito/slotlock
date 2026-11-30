@@ -52,6 +52,7 @@ static DAEMON_SPAWN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
 static ICON_DISK_INIT: OnceLock<()> = OnceLock::new();
 static INSTALLED_SCAN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static FLOW_TIMER_CREATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static INSTALLED_APPS_CACHE: OnceLock<Mutex<Option<Vec<UiInstalledApp>>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1704,6 +1705,11 @@ fn ensure_flow_timer_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWind
     if let Some(win) = app.get_webview_window("flow-timer") {
         return Some(win);
     }
+    let lock = FLOW_TIMER_CREATE_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().ok();
+    if let Some(win) = app.get_webview_window("flow-timer") {
+        return Some(win);
+    }
     WebviewWindowBuilder::new(
         app,
         "flow-timer",
@@ -1725,18 +1731,23 @@ fn ensure_flow_timer_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWind
 }
 
 #[tauri::command]
-fn show_flow_timer(app: tauri::AppHandle, hide_main: bool) {
+async fn show_flow_timer(app: tauri::AppHandle, hide_main: bool) -> Result<(), String> {
     PICKER_ACTIVE.store(false, Ordering::Relaxed);
-    if let Some(timer_win) = ensure_flow_timer_window(&app) {
-        let _ = timer_win.show();
-        let _ = timer_win.set_always_on_top(true);
-        let _ = timer_win.set_focus();
+    let app_build = app.clone();
+    let timer_win = tauri::async_runtime::spawn_blocking(move || ensure_flow_timer_window(&app_build))
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(win) = timer_win {
+        let _ = win.show();
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_focus();
     }
     if hide_main {
         if let Some(main_win) = app.get_webview_window("main") {
             let _ = main_win.hide();
         }
     }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2357,6 +2368,10 @@ pub fn run() {
                                 let _ = get_app_icons(chunk.to_vec());
                             }
                             let _ = warmup_handle.emit("installed-apps-ready", apps.len());
+                        }
+                        if !picker_mode {
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                            let _ = ensure_flow_timer_window(&warmup_handle);
                         }
                     })
                     .ok();

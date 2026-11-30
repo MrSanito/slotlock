@@ -254,15 +254,14 @@ export default function App() {
       strict_allowed_only: payload.strictAllowedOnly ?? true,
     });
 
-    // Show the always-on-top Flow State Timer over all windows (and hide setup if launched from --pick)
-    await showFlowTimer(snapshot.picker_mode);
-
     if (snapshot.picker_mode) {
+      await showFlowTimer(true);
       return;
     }
 
     setShowPicker(false);
     showToast("Flow session started");
+    void showFlowTimer(false);
     await refresh();
   };
 
