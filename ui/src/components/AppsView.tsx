@@ -94,11 +94,11 @@ export function AppsView({ config, daemonConnected, targetSlot, onSaveConfig }: 
       <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h3 className="font-medium text-zinc-100">Running Apps Picker</h3>
+            <h3 className="font-medium text-zinc-100">Running Apps</h3>
             <p className="text-xs text-zinc-400">
               {targetSlotObj
-                ? `Picking for slot "${targetSlotObj.name}" in ${targetProfile?.name}`
-                : "Inspect currently visible windows and add their exact .exe names without guessing."}
+                ? `Adding to "${targetSlotObj.name}" in ${targetProfile?.name}`
+                : "Add currently open apps directly to Free or Always Allowed."}
             </p>
           </div>
           <button

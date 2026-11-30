@@ -109,33 +109,15 @@ export function ProfilesView({ config, onSaveConfig, onJumpToAppsPicker }: Props
       {selectedProfile && (
         <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5 space-y-5">
           <div className="flex flex-wrap items-end justify-between gap-4">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 flex-1 max-w-lg">
-              <label className="space-y-1 text-xs text-zinc-400">
-                <span>Profile Name</span>
-                <ClearableInput
-                  value={selectedProfile.name}
-                  onChange={(e) => updateProfile((p) => ({ ...p, name: e.target.value }))}
-                  onClear={() => updateProfile((p) => ({ ...p, name: "" }))}
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-emerald-500 focus:outline-none"
-                />
-              </label>
-              <label className="space-y-1 text-xs text-zinc-400">
-                <span>Profile ID</span>
-                <ClearableInput
-                  value={selectedProfile.id}
-                  onChange={(e) => {
-                    const nextId = e.target.value;
-                    updateProfile((p) => ({ ...p, id: nextId }));
-                    setSelectedId(nextId);
-                  }}
-                  onClear={() => {
-                    updateProfile((p) => ({ ...p, id: "" }));
-                    setSelectedId("");
-                  }}
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-sm text-zinc-100 focus:border-emerald-500 focus:outline-none"
-                />
-              </label>
-            </div>
+            <label className="space-y-1 text-xs text-zinc-400 flex-1 max-w-xs">
+              <span>Profile Name</span>
+              <ClearableInput
+                value={selectedProfile.name}
+                onChange={(e) => updateProfile((p) => ({ ...p, name: e.target.value }))}
+                onClear={() => updateProfile((p) => ({ ...p, name: "" }))}
+                className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-emerald-500 focus:outline-none"
+              />
+            </label>
 
             {draft.profiles.length > 1 && (
               <button

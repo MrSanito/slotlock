@@ -212,6 +212,7 @@ export function SessionPickerModal({
     ![30, 60, 90].includes(defaultMins) ? String(defaultMins) : "45"
   );
   const [search, setSearch] = useState("");
+  const [onlyRunning, setOnlyRunning] = useState(false);
   // Store normalized exe names so both open apps AND future-launched installed apps stay allowed.
   const [selectedExes, setSelectedExes] = useState<Set<string>>(new Set());
   const loadGenRef = useRef(0);
@@ -333,7 +334,7 @@ export function SessionPickerModal({
     if (item.is_protected_devtool || alwaysSet.has(item.norm_exe)) {
       return {
         kept: true,
-        typeLabel: "DevTool / System · Protected",
+        typeLabel: "Protected",
         locked: true,
       };
     }
@@ -342,35 +343,29 @@ export function SessionPickerModal({
     if (selectedExes.has(item.norm_exe)) {
       return {
         kept: true,
-        typeLabel: item.is_running
-          ? slotName
-            ? `${slotName} · Allowed`
-            : "Allowed"
-          : "Installed · Won't close if opened",
+        typeLabel: slotName ? `${slotName} · Allowed` : "Allowed",
         locked: false,
       };
     }
 
     return {
       kept: false,
-      typeLabel: item.is_running
-        ? slotName
-          ? `${slotName} · Will Close`
-          : "Running · Will Close"
-        : "Installed · Blocked if opened",
+      typeLabel: item.is_running ? "Will close" : "Blocked",
       locked: false,
     };
   };
 
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return items;
-    return items.filter(
-      (item) =>
+    return items.filter((item) => {
+      if (onlyRunning && !item.is_running) return false;
+      if (!q) return true;
+      return (
         item.primary_title.toLowerCase().includes(q) ||
         item.exe_name.toLowerCase().includes(q)
-    );
-  }, [items, search]);
+      );
+    });
+  }, [items, search, onlyRunning]);
 
   const { selectedRows, deselectedRows, userSelectedCount } = useMemo(() => {
     const selected: { item: PickerItem; status: PickerRowStatus }[] = [];
@@ -438,10 +433,10 @@ export function SessionPickerModal({
             </div>
             <div>
               <h2 className="text-base font-semibold text-zinc-100">
-                Select Running &amp; Installed Apps
+                Choose Apps to Keep Open
               </h2>
               <p className="text-xs text-zinc-400">
-                All running and installed apps start in Deselected below — check any app so it stays open even if launched mid-session.
+                Checked apps stay open during your Focus session.
               </p>
             </div>
           </div>
@@ -512,23 +507,41 @@ export function SessionPickerModal({
             </div>
 
             <div className="flex items-center gap-2">
+              <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
+                <button
+                  onClick={() => setOnlyRunning(false)}
+                  className={`rounded-md px-2 py-0.5 font-medium transition cursor-pointer ${
+                    !onlyRunning ? "bg-zinc-800 text-zinc-100" : "text-zinc-500 hover:text-zinc-300"
+                  }`}
+                >
+                  All
+                </button>
+                <button
+                  onClick={() => setOnlyRunning(true)}
+                  className={`rounded-md px-2 py-0.5 font-medium transition cursor-pointer ${
+                    onlyRunning ? "bg-zinc-800 text-zinc-100" : "text-zinc-500 hover:text-zinc-300"
+                  }`}
+                >
+                  Running
+                </button>
+              </div>
               <ClearableInput
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 onClear={() => setSearch("")}
-                placeholder="Filter apps..."
+                placeholder="Search apps..."
                 leftIcon={
                   <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
                 }
-                className="w-48 rounded-lg border border-zinc-800 bg-zinc-950 py-1 pl-8 pr-2.5 text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                className="w-40 rounded-lg border border-zinc-800 bg-zinc-950 py-1 pl-8 pr-2.5 text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
               />
               <button
                 onClick={() => loadApps(false)}
                 disabled={installedScanning}
                 className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer"
+                title="Refresh app list"
               >
                 <RefreshCw className={`h-3 w-3 ${installedScanning ? "animate-spin" : ""}`} />
-                Refresh
               </button>
             </div>
           </div>
@@ -558,26 +571,17 @@ export function SessionPickerModal({
               )}
               {/* Section 1: Selected / Allowed Apps */}
               <div className="space-y-2">
-                <div className="flex items-center justify-between px-1">
-                  <div className="flex items-center gap-2">
-                    <span className="h-2 w-2 rounded-full bg-emerald-400" />
-                    <h3 className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
-                      Selected Apps · Allowed ({selectedRows.length})
-                    </h3>
-                  </div>
-                  <span className="text-[11px] text-zinc-500">
-                    Uncheck any app to move it down to Deselected
-                  </span>
+                <div className="flex items-center gap-2 px-1">
+                  <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
+                    Allowed ({selectedRows.length})
+                  </h3>
                 </div>
 
                 <div className="overflow-hidden rounded-xl border border-emerald-500/25 bg-zinc-900/50">
-                  <div className="grid grid-cols-[1fr_auto] items-center border-b border-zinc-800/80 bg-zinc-950/60 px-4 py-2 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-                    <span>App</span>
-                    <span className="text-right">Allow</span>
-                  </div>
                   {selectedRows.length === 0 ? (
                     <div className="px-4 py-4 text-xs text-zinc-500">
-                      Nothing selected yet — tick any checkbox in Deselected Apps below to shift it here.
+                      Nothing selected yet — check any app below to keep it open.
                     </div>
                   ) : (
                     <div className="divide-y divide-zinc-800/60">
@@ -594,25 +598,16 @@ export function SessionPickerModal({
                 </div>
               </div>
 
-              {/* Section 2: Deselected Apps (Default for all running & installed apps) */}
+              {/* Section 2: Deselected Apps */}
               <div className="space-y-2">
-                <div className="flex items-center justify-between px-1">
-                  <div className="flex items-center gap-2">
-                    <span className="h-2 w-2 rounded-full bg-rose-400" />
-                    <h3 className="text-xs font-semibold uppercase tracking-wider text-rose-300">
-                      Deselected Apps · Will Close / Block ({deselectedRows.length})
-                    </h3>
-                  </div>
-                  <span className="text-[11px] text-zinc-500">
-                    Check any app to allow it &amp; shift up
-                  </span>
+                <div className="flex items-center gap-2 px-1">
+                  <span className="h-2 w-2 rounded-full bg-rose-400" />
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-rose-300">
+                    Blocked ({deselectedRows.length})
+                  </h3>
                 </div>
 
                 <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/35">
-                  <div className="grid grid-cols-[1fr_auto] items-center border-b border-zinc-800/80 bg-zinc-950/60 px-4 py-2 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-                    <span>App</span>
-                    <span className="text-right">Allow</span>
-                  </div>
                   {deselectedRows.length === 0 ? (
                     <div className="px-4 py-4 text-xs text-zinc-500">
                       All matching apps are currently allowed.

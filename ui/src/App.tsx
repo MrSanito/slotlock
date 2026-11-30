@@ -281,30 +281,46 @@ export default function App() {
 
   const navItems: { id: Tab; label: string; icon: React.ComponentType<{ className?: string }> }[] =
     [
-      { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
+      { id: "dashboard", label: "Focus", icon: LayoutDashboard },
       { id: "profiles", label: "Profiles", icon: Sliders },
       { id: "apps", label: "Apps", icon: AppWindow },
+      { id: "stats", label: "Stats", icon: BarChart3 },
       { id: "settings", label: "Settings", icon: Settings },
-      { id: "stats", label: "Statistics", icon: BarChart3 },
     ];
+
+  const activeProfileName =
+    snapshot.state?.profile_name ?? snapshot.config.session.active_profile;
 
   return (
     <div className="flex h-screen flex-col bg-zinc-950 text-zinc-100">
       <header className="flex items-center justify-between border-b border-zinc-800/80 px-5 py-3">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-400">
-            <Lock className="h-4 w-4" />
+          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-400">
+            <Lock className="h-3.5 w-3.5" />
           </div>
-          <div>
-            <h1 className="text-sm font-semibold leading-none text-zinc-100">SlotLock</h1>
-            <p className="mt-1 text-[11px] text-zinc-500">
-              {snapshot.daemon_connected
-                ? `Focus guard active · ${snapshot.state?.profile_name ?? snapshot.config.session.active_profile} profile`
-                : startingDaemon
-                ? "Starting background guard..."
-                : "Background guard not running"}
-            </p>
-          </div>
+          <span className="text-sm font-semibold text-zinc-100">SlotLock</span>
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+              snapshot.daemon_connected
+                ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-300"
+                : "border-zinc-800 bg-zinc-900 text-zinc-400"
+            }`}
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                snapshot.daemon_connected
+                  ? "bg-emerald-400"
+                  : startingDaemon
+                  ? "bg-amber-400 animate-pulse"
+                  : "bg-zinc-500"
+              }`}
+            />
+            {snapshot.daemon_connected
+              ? activeProfileName
+              : startingDaemon
+              ? "Starting..."
+              : "Guard Off"}
+          </span>
         </div>
 
         <nav className="flex items-center gap-1">
@@ -315,7 +331,7 @@ export default function App() {
               <button
                 key={item.id}
                 onClick={() => setTab(item.id)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition cursor-pointer ${
                   active
                     ? "bg-zinc-800 text-zinc-100"
                     : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
@@ -329,8 +345,8 @@ export default function App() {
         </nav>
       </header>
 
-      <main className="flex-1 overflow-y-auto p-6">
-        <div className="mx-auto max-w-4xl">
+      <main className="flex-1 overflow-y-auto px-5 py-6">
+        <div className="mx-auto max-w-3xl">
           <Suspense
             fallback={
               <div className="py-12 text-center text-xs text-zinc-500">Loading view...</div>

@@ -35,6 +35,8 @@ const DEFAULT_DAEMON_STATE = Object.freeze({
 let nativePort = null;
 let queueTail = Promise.resolve();
 let startupQuietUntil = 0;
+let reopeningUrl = null;
+const exemptNewTabIds = new Set();
 
 function clamp(n, min, max) {
   const num = Number(n);
@@ -169,7 +171,14 @@ async function handleDaemonMessage(msg) {
       lastSeenAt: Date.now(),
     });
     await runEnforcement(null);
+  } else if (msg.type === "error") {
+    await saveDaemonState({ connected: false });
+    await updateBadge();
   }
+}
+
+function getTabUrl(tab) {
+  return (tab && (tab.url || tab.pendingUrl)) || "";
 }
 
 function isBlankNewTab(url) {
@@ -180,12 +189,13 @@ function isBlankNewTab(url) {
 
 async function parkTabs(tabsToPark) {
   const clean = tabsToPark
-    .filter((t) => t && t.url && !isBlankNewTab(t.url))
-    .map((t) => ({
-      id: `${Date.now()}_${t.id}_${Math.random().toString(36).slice(2, 6)}`,
-      title: t.title || t.url,
-      url: t.url,
-      favIconUrl: t.favIconUrl || "",
+    .map((t) => ({ tab: t, url: getTabUrl(t) }))
+    .filter(({ tab, url }) => tab && url && !isBlankNewTab(url))
+    .map(({ tab, url }) => ({
+      id: `${Date.now()}_${tab.id}_${Math.random().toString(36).slice(2, 6)}`,
+      title: tab.title || url,
+      url,
+      favIconUrl: tab.favIconUrl || "",
       closedAt: Date.now(),
     }));
 
@@ -207,7 +217,11 @@ function pickVictimTab(tabs, overflowMode, justCreatedTabId) {
   const unpinned = tabs.filter((t) => !t.pinned);
   if (unpinned.length === 0) return null;
 
-  if (overflowMode === "block_new" && justCreatedTabId != null) {
+  if (
+    overflowMode === "block_new" &&
+    justCreatedTabId != null &&
+    !exemptNewTabIds.has(justCreatedTabId)
+  ) {
     const created = unpinned.find((t) => t.id === justCreatedTabId);
     if (created) return created;
   }
@@ -249,11 +263,15 @@ async function enforceSingleWindow(win, settings, effectiveMaxTabs, justCreatedT
     const victim = pickVictimTab(workingTabs, settings.overflowMode, justCreatedTabId);
     if (!victim || victim.id == null) break;
 
-    closedTabs.push(victim);
     workingTabs = workingTabs.filter((t) => t.id !== victim.id);
     try {
       await chrome.tabs.remove(victim.id);
+      closedTabs.push(victim);
     } catch (_) {}
+  }
+
+  if (justCreatedTabId != null) {
+    exemptNewTabIds.delete(justCreatedTabId);
   }
 
   if (closedTabs.length > 0) {
@@ -368,6 +386,29 @@ function queueTask(fn) {
   return queueTail;
 }
 
+async function getTargetNormalWindow(settings) {
+  try {
+    const win = await chrome.windows.getLastFocused({ populate: true });
+    if (
+      win &&
+      win.type === "normal" &&
+      !(win.incognito && settings.privateMode === "ignore")
+    ) {
+      return win;
+    }
+    const all = await chrome.windows.getAll({ populate: true, windowTypes: ["normal"] });
+    const eligible = all.filter((w) => !(w.incognito && settings.privateMode === "ignore"));
+    return eligible.find((w) => w.focused) || eligible[0] || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function countWindowTabs(win, settings) {
+  if (!win || !Array.isArray(win.tabs)) return 0;
+  return settings.countPinned ? win.tabs.length : win.tabs.filter((t) => !t.pinned).length;
+}
+
 async function updateBadge() {
   const { settings, daemonState } = await getStorageState();
   const { effectiveEnabled, effectiveMaxTabs } = resolveEffectiveLimits(settings, daemonState);
@@ -378,13 +419,8 @@ async function updateBadge() {
     return;
   }
 
-  let count = 0;
-  try {
-    const win = await chrome.windows.getLastFocused({ populate: true });
-    if (win && win.type === "normal" && Array.isArray(win.tabs)) {
-      count = settings.countPinned ? win.tabs.length : win.tabs.filter((t) => !t.pinned).length;
-    }
-  } catch (_) {}
+  const win = await getTargetNormalWindow(settings);
+  const count = countWindowTabs(win, settings);
 
   const color =
     count > effectiveMaxTabs ? "#ef4444" : count === effectiveMaxTabs ? "#f59e0b" : "#10b981";
@@ -399,6 +435,7 @@ function isLoosening(prev, next) {
   if (prev.countPinned && !next.countPinned) return true;
   if (!prev.enforceOnlyInDaemonSession && next.enforceOnlyInDaemonSession) return true;
   if (prev.privateMode !== "ignore" && next.privateMode === "ignore") return true;
+  if (next.cooldownMinutes < prev.cooldownMinutes) return true;
   return false;
 }
 
@@ -448,6 +485,11 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 chrome.tabs.onCreated.addListener((tab) => {
+  const tabUrl = getTabUrl(tab);
+  if (reopeningUrl && tabUrl === reopeningUrl && tab.id != null) {
+    exemptNewTabIds.add(tab.id);
+    reopeningUrl = null;
+  }
   if (Date.now() < startupQuietUntil) {
     scheduleStartupTrim();
     return;
@@ -501,18 +543,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg !== "object") return { ok: false };
 
     if (msg.type === "get_popup_state") {
-      connectNative();
+      try {
+        if (!nativePort) connectNative();
+        else nativePort.postMessage({ type: "hello", client: "extension" });
+      } catch (_) {
+        nativePort = null;
+      }
       const state = await getStorageState();
       const effective = resolveEffectiveLimits(state.settings, state.daemonState);
-      let currentTabCount = 0;
-      try {
-        const win = await chrome.windows.getLastFocused({ populate: true });
-        if (win && win.type === "normal" && Array.isArray(win.tabs)) {
-          currentTabCount = state.settings.countPinned
-            ? win.tabs.length
-            : win.tabs.filter((t) => !t.pinned).length;
-        }
-      } catch (_) {}
+      const win = await getTargetNormalWindow(state.settings);
+      const currentTabCount = countWindowTabs(win, state.settings);
       return {
         ok: true,
         ...state,
@@ -540,7 +580,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         await chrome.storage.local.set({
           parkedTabs: parkedTabs.filter((p) => p.id !== msg.id),
         });
-        await chrome.tabs.create({ url: target.url, active: true });
+        reopeningUrl = target.url;
+        try {
+          const created = await chrome.tabs.create({ url: target.url, active: true });
+          if (created && created.id != null) {
+            exemptNewTabIds.add(created.id);
+          }
+        } finally {
+          reopeningUrl = null;
+        }
       }
       return { ok: true };
     }

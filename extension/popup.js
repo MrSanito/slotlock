@@ -54,7 +54,8 @@ async function refreshPopup() {
     : "Paused";
 
   counterEl.innerHTML = `${currentTabCount} / ${effective.effectiveMaxTabs} <span>tabs</span>`;
-  ruleSummary.textContent = `Max ${effective.effectiveMaxTabs} tabs · ${effective.effectiveMaxWindows} win · ${settings.overflowMode}`;
+  const modeLabel = settings.overflowMode === "block_new" ? "Block new" : "Close oldest";
+  ruleSummary.textContent = `Max ${effective.effectiveMaxTabs} tabs · ${effective.effectiveMaxWindows} win · ${modeLabel}`;
 
   toggleBtn.textContent = settings.enabled ? "Pause" : "Enable";
   toggleBtn.className = settings.enabled ? "btn" : "btn btn-primary";

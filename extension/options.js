@@ -64,6 +64,10 @@ function renderPendingBanner() {
     )}`;
   } else {
     banner.style.display = "none";
+    if (activePending) {
+      activePending = null;
+      void loadOptions();
+    }
   }
 }
 
