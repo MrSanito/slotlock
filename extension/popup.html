@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SlotLock Tab Limit</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body class="popup-body">
+    <header class="header">
+      <div class="brand">
+        <img src="icons/icon32.png" alt="SlotLock" />
+        <div>
+          <h1>SlotLock</h1>
+          <p class="subtitle" id="subStatus">Loading...</p>
+        </div>
+      </div>
+
+      <div style="display:flex;align-items:center;gap:6px;">
+        <span class="pill" id="daemonPill">
+          <span class="dot"></span>
+          <span id="daemonLabel">Standalone</span>
+        </span>
+        <button class="icon-btn" id="openOptions" title="Options">Settings</button>
+      </div>
+    </header>
+
+    <div id="pendingBanner" class="banner" style="display:none;">
+      <span id="pendingText">Pending change...</span>
+      <button class="btn" id="cancelPendingBtn">Cancel</button>
+    </div>
+
+    <section class="card">
+      <div class="status-row">
+        <div>
+          <div class="counter" id="tabCounter">0 / 3 <span>tabs</span></div>
+          <div class="subtitle" id="ruleSummary">Max 3 tabs · 1 window · close_oldest</div>
+        </div>
+        <button class="btn" id="toggleEnabledBtn">Pause</button>
+      </div>
+    </section>
+
+    <section>
+      <div class="section-hdr">
+        <h2>Parked Tabs (<span id="parkedCount">0</span>)</h2>
+        <button class="btn btn-ghost" id="clearParkedBtn">Clear</button>
+      </div>
+      <div id="parkedList" class="parked-list"></div>
+    </section>
+
+    <div id="toast" class="toast" style="display:none;"></div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

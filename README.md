@@ -17,6 +17,7 @@ Instead of blocking websites by name, SlotLock enforces **slot limits** per prof
 
 - `daemon/` — Rust background daemon (`slotlock.exe`)
 - `ui/` — On-demand Tauri settings & stats app (`slotlock-ui.exe`)
+- `extension/` — Manifest V3 Brave tab/window limiter extension (`SlotLock Tab Limit`)
 - `installer/` — Inno Setup per-user installer script (`slotlock.iss`)
 - `docs/` — Process discovery notes and app documentation
 

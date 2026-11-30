@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SlotLock Extension Settings</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body class="options-body">
+    <header class="header">
+      <div class="brand">
+        <img src="icons/icon48.png" alt="SlotLock" />
+        <div>
+          <h1>SlotLock Brave Extension Options</h1>
+          <p class="subtitle">Zero network access · Zero page reading · Local settings only</p>
+        </div>
+      </div>
+      <button class="btn btn-primary" id="saveBtn">Save Options</button>
+    </header>
+
+    <div id="pendingBanner" class="banner" style="display:none;">
+      <span id="pendingText">Pending loosening change...</span>
+      <button class="btn" id="cancelPendingBtn">Cancel Pending</button>
+    </div>
+
+    <section class="card">
+      <div class="form-grid">
+        <div class="field">
+          <label for="maxTabs">Max tabs per window (1–10)</label>
+          <input id="maxTabs" type="number" min="1" max="10" />
+        </div>
+        <div class="field">
+          <label for="maxWindows">Max normal windows (1–5)</label>
+          <input id="maxWindows" type="number" min="1" max="5" />
+        </div>
+        <div class="field">
+          <label for="overflowMode">When tab limit is exceeded</label>
+          <select id="overflowMode">
+            <option value="close_oldest">Close oldest inactive tab (Recommended)</option>
+            <option value="block_new">Block newly opened tab</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="privateMode">Private (Incognito) windows</label>
+          <select id="privateMode">
+            <option value="merge">Count &amp; enforce like normal windows</option>
+            <option value="block">Close private windows automatically</option>
+            <option value="ignore">Ignore private windows</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="cooldownMinutes">Friction cooldown when loosening (minutes, 0 = instant)</label>
+          <input id="cooldownMinutes" type="number" min="0" max="60" />
+        </div>
+      </div>
+
+      <div class="toggle-row" style="margin-top:14px;">
+        <div>
+          <strong>Enable extension enforcement</strong>
+          <span>Disable applies after cooldown delay (when &gt; 0).</span>
+        </div>
+        <input id="enabled" type="checkbox" />
+      </div>
+
+      <div class="toggle-row">
+        <div>
+          <strong>Count pinned tabs against the tab limit</strong>
+          <span>Pinned tabs themselves are never closed.</span>
+        </div>
+        <input id="countPinned" type="checkbox" />
+      </div>
+
+      <div class="toggle-row">
+        <div>
+          <strong>Show notification when SlotLock parks a tab</strong>
+          <span>Displays a brief notice when an excess tab is moved to Parked Tabs.</span>
+        </div>
+        <input id="notifications" type="checkbox" />
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="status-row" style="margin-bottom:8px;">
+        <div>
+          <strong>Desktop Daemon Sync (Native Messaging)</strong>
+          <div class="subtitle" id="daemonSyncStatus">Checking connection...</div>
+        </div>
+        <button class="btn" id="reconnectBtn">Reconnect Daemon</button>
+      </div>
+
+      <div class="toggle-row">
+        <div>
+          <strong>Follow profile tab &amp; window limits from SlotLock app</strong>
+          <span>Uses standalone defaults whenever the desktop app is closed.</span>
+        </div>
+        <input id="followDaemon" type="checkbox" />
+      </div>
+
+      <div class="toggle-row">
+        <div>
+          <strong>Only enforce Brave limits during active Flow sessions</strong>
+          <span>Unchecked = always enforce limits even when desktop session is idle.</span>
+        </div>
+        <input id="enforceOnlyInDaemonSession" type="checkbox" />
+      </div>
+
+      <div class="toggle-row">
+        <div>
+          <strong>Fixed Extension ID (for Native Messaging)</strong>
+          <span class="mono" id="extIdDisplay">cnebfidfcifojoklkcfikhdpdenefchl</span>
+        </div>
+      </div>
+    </section>
+
+    <div id="toast" class="toast" style="display:none;"></div>
+
+    <script src="options.js"></script>
+  </body>
+</html>

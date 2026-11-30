@@ -90,7 +90,10 @@ fn main() {
         print_real_windows();
         return;
     }
-    if args.iter().any(|a| a == "--native-host") {
+    if args
+        .iter()
+        .any(|a| a == "--native-host" || a.starts_with("chrome-extension://"))
+    {
         std::process::exit(run_native_host());
     }
 

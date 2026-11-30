@@ -1,0 +1,9 @@
+{
+  "name": "com.slotlock.daemon",
+  "description": "SlotLock desktop focus daemon native messaging bridge",
+  "path": "C:\\Users\\vishal\\AppData\\Local\\Programs\\SlotLock\\slotlock.exe",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://cnebfidfcifojoklkcfikhdpdenefchl/"
+  ]
+}

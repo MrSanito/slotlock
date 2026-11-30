@@ -49,6 +49,11 @@ if ($Autostart) {
     Set-ItemProperty -Path $runKey -Name "SlotLock" -Value "`"$(Join-Path $installDir 'slotlock.exe')`" --tray"
 }
 
+$nativeHostScript = Join-Path $repoRoot "extension\install-native-host.ps1"
+if (Test-Path $nativeHostScript) {
+    & $nativeHostScript -DaemonExePath (Join-Path $installDir "slotlock.exe")
+}
+
 Write-Output "Installed SlotLock to: $installDir"
 Write-Output "Start Menu shortcuts created in: $startMenu"
 

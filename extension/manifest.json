@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "SlotLock Tab Limit",
+  "version": "0.1.0",
+  "description": "Enforce tab and window limits in Brave cleanly without losing tabs.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": [
+    "tabs",
+    "storage",
+    "alarms",
+    "notifications",
+    "nativeMessaging"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "SlotLock Tab Limit",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
+  },
+  "options_page": "options.html",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAp+mqyyDy7Q91G4j4MZuXX0MuTUV6hu93UcsolMxdeOPKflBwHUDlAihsUO8Y5YO8SgBJsqgsLdiCWE1u1QPNObraqx4SGlzjd3ul3/OIa6xI5Isk3O/m+C5LmcCFI4MRGZ1ggAkPP0k62GJ6ziXcsxzQh9YKsrV0w7JdSabRr2nlpmVTFITMydjpdrYsaqJ6F/AHlNLpDADFp6oC61rIGGvCG/w0qDHFwC7o4T9tGDmqZDAxK/7M+PeetIxRV/sgN7fkFuU7u0/QUshQ8Xv1xc1uEEHlKCDQ/e/uj8L9SBYKC2snOtR0NPnzF7Me8pOWOSQWHVR2WAodEYFpshDiOwIDAQAB"
+}
