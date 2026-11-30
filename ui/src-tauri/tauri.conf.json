@@ -19,20 +19,6 @@
         "minWidth": 820,
         "minHeight": 560,
         "resizable": true
-      },
-      {
-        "label": "flow-timer",
-        "title": "SlotLock Flow",
-        "url": "index.html?window=timer",
-        "width": 288,
-        "height": 204,
-        "decorations": false,
-        "transparent": true,
-        "alwaysOnTop": true,
-        "resizable": false,
-        "skipTaskbar": true,
-        "visible": false,
-        "shadow": false
       }
     ],
     "security": {

@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AppWindow, Lock, RefreshCw, Search, X } from "lucide-react";
-import { listInstalledApps, listOpenWindows } from "../api";
-import type { SlotLockConfig } from "../types";
+import { getAppIcons, listInstalledApps, listOpenWindows } from "../api";
+import type { InstalledApp, OpenWindow, SlotLockConfig } from "../types";
 
 interface Props {
   config: SlotLockConfig;
@@ -21,6 +21,7 @@ interface Props {
 interface PickerItem {
   key: string;
   exe_name: string;
+  exe_path: string;
   norm_exe: string;
   primary_title: string;
   icon_data_url?: string | null;
@@ -121,6 +122,76 @@ function PickerAppRow({
   );
 }
 
+function mergePickerItems(
+  openWindows: OpenWindow[],
+  installedApps: InstalledApp[],
+  existingIcons?: Map<string, string>
+): PickerItem[] {
+  const merged = new Map<string, PickerItem>();
+
+  for (const w of openWindows) {
+    const ne = norm(w.exe_name);
+    if (!ne || HIDDEN_PICKER_EXES.has(ne)) continue;
+    const cachedIcon = w.exe_path ? existingIcons?.get(w.exe_path) : undefined;
+    const existing = merged.get(ne);
+    if (existing) {
+      existing.hwnds.push(w.hwnd);
+      if (!existing.exe_path && w.exe_path) {
+        existing.exe_path = w.exe_path;
+      }
+      if (!existing.icon_data_url && (w.icon_data_url || cachedIcon)) {
+        existing.icon_data_url = w.icon_data_url ?? cachedIcon;
+      }
+    } else {
+      merged.set(ne, {
+        key: ne,
+        exe_name: w.exe_name,
+        exe_path: w.exe_path ?? "",
+        norm_exe: ne,
+        primary_title: w.title || w.exe_name.replace(/\.exe$/i, ""),
+        icon_data_url: w.icon_data_url ?? cachedIcon ?? null,
+        is_running: true,
+        hwnds: [w.hwnd],
+        is_protected_devtool: Boolean(w.is_protected_devtool),
+      });
+    }
+  }
+
+  for (const app of installedApps) {
+    const ne = norm(app.exe_name);
+    if (!ne || HIDDEN_PICKER_EXES.has(ne)) continue;
+    const cachedIcon = app.exe_path ? existingIcons?.get(app.exe_path) : undefined;
+    const existing = merged.get(ne);
+    if (existing) {
+      if (!existing.exe_path && app.exe_path) {
+        existing.exe_path = app.exe_path;
+      }
+      if (!existing.icon_data_url && (app.icon_data_url || cachedIcon)) {
+        existing.icon_data_url = app.icon_data_url ?? cachedIcon;
+      }
+      existing.is_protected_devtool =
+        existing.is_protected_devtool || Boolean(app.is_protected_devtool);
+    } else {
+      merged.set(ne, {
+        key: ne,
+        exe_name: app.exe_name,
+        exe_path: app.exe_path ?? "",
+        norm_exe: ne,
+        primary_title: app.display_name,
+        icon_data_url: app.icon_data_url ?? cachedIcon ?? null,
+        is_running: false,
+        hwnds: [],
+        is_protected_devtool: Boolean(app.is_protected_devtool),
+      });
+    }
+  }
+
+  return Array.from(merged.values()).sort((a, b) => {
+    if (a.is_running !== b.is_running) return a.is_running ? -1 : 1;
+    return a.primary_title.toLowerCase().localeCompare(b.primary_title.toLowerCase());
+  });
+}
+
 export function SessionPickerModal({
   config,
   initialFlowMinutes,
@@ -130,6 +201,7 @@ export function SessionPickerModal({
 }: Props) {
   const [items, setItems] = useState<PickerItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [installedScanning, setInstalledScanning] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [profileId, setProfileId] = useState<string>(config.session.active_profile);
@@ -141,6 +213,8 @@ export function SessionPickerModal({
   const [search, setSearch] = useState("");
   // Store normalized exe names so both open apps AND future-launched installed apps stay allowed.
   const [selectedExes, setSelectedExes] = useState<Set<string>>(new Set());
+  const loadGenRef = useRef(0);
+  const iconCacheRef = useRef<Map<string, string>>(new Map());
 
   const alwaysSet = useMemo(
     () => new Set(config.always_allowed.map(norm)),
@@ -152,82 +226,90 @@ export function SessionPickerModal({
     [config.profiles, profileId]
   );
 
-  const loadApps = async (resetSelection: boolean) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [openWindows, installedApps] = await Promise.all([
-        listOpenWindows(),
-        listInstalledApps(!resetSelection),
-      ]);
+  const hydrateMissingIcons = async (list: PickerItem[], gen: number) => {
+    const missingPaths = Array.from(
+      new Set(
+        list
+          .filter((it) => !it.icon_data_url && it.exe_path && !iconCacheRef.current.has(it.exe_path))
+          .map((it) => it.exe_path)
+      )
+    );
+    if (missingPaths.length === 0) return;
 
-      const merged = new Map<string, PickerItem>();
-
-      for (const w of openWindows) {
-        const ne = norm(w.exe_name);
-        if (!ne || HIDDEN_PICKER_EXES.has(ne)) continue;
-        const existing = merged.get(ne);
-        if (existing) {
-          existing.hwnds.push(w.hwnd);
-          if (!existing.icon_data_url && w.icon_data_url) {
-            existing.icon_data_url = w.icon_data_url;
-          }
-        } else {
-          merged.set(ne, {
-            key: ne,
-            exe_name: w.exe_name,
-            norm_exe: ne,
-            primary_title: w.title || w.exe_name.replace(/\.exe$/i, ""),
-            icon_data_url: w.icon_data_url,
-            is_running: true,
-            hwnds: [w.hwnd],
-            is_protected_devtool: Boolean(w.is_protected_devtool),
-          });
+    const BATCH_SIZE = 24;
+    for (let i = 0; i < missingPaths.length; i += BATCH_SIZE) {
+      if (loadGenRef.current !== gen) return;
+      const batch = missingPaths.slice(i, i + BATCH_SIZE);
+      try {
+        const fetched = await getAppIcons(batch);
+        if (loadGenRef.current !== gen) return;
+        const entries = Object.entries(fetched);
+        if (entries.length === 0) continue;
+        for (const [p, url] of entries) {
+          iconCacheRef.current.set(p, url);
         }
+        setItems((prev) =>
+          prev.map((it) => {
+            if (it.icon_data_url || !it.exe_path) return it;
+            const url = iconCacheRef.current.get(it.exe_path);
+            return url ? { ...it, icon_data_url: url } : it;
+          })
+        );
+      } catch {
+        // Ignore transient icon extraction failures cleanly.
       }
-
-      for (const app of installedApps) {
-        const ne = norm(app.exe_name);
-        if (!ne || HIDDEN_PICKER_EXES.has(ne)) continue;
-        const existing = merged.get(ne);
-        if (existing) {
-          if (!existing.icon_data_url && app.icon_data_url) {
-            existing.icon_data_url = app.icon_data_url;
-          }
-          existing.is_protected_devtool =
-            existing.is_protected_devtool || Boolean(app.is_protected_devtool);
-        } else {
-          merged.set(ne, {
-            key: ne,
-            exe_name: app.exe_name,
-            norm_exe: ne,
-            primary_title: app.display_name,
-            icon_data_url: app.icon_data_url,
-            is_running: false,
-            hwnds: [],
-            is_protected_devtool: Boolean(app.is_protected_devtool),
-          });
-        }
-      }
-
-      const list = Array.from(merged.values()).sort((a, b) => {
-        if (a.is_running !== b.is_running) return a.is_running ? -1 : 1;
-        return a.primary_title.toLowerCase().localeCompare(b.primary_title.toLowerCase());
-      });
-
-      setItems(list);
-      if (resetSelection) {
-        setSelectedExes(new Set());
-      }
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setLoading(false);
     }
   };
 
+  const loadApps = async (resetSelection: boolean) => {
+    const gen = ++loadGenRef.current;
+    setLoading(true);
+    setInstalledScanning(true);
+    setError(null);
+    if (resetSelection) {
+      setSelectedExes(new Set());
+    }
+
+    let openWins: OpenWindow[] = [];
+    let installed: InstalledApp[] = [];
+
+    const openPromise = listOpenWindows()
+      .then((wins) => {
+        if (loadGenRef.current !== gen) return;
+        openWins = wins;
+        setItems(mergePickerItems(openWins, installed, iconCacheRef.current));
+        setLoading(false);
+      })
+      .catch((e) => {
+        if (loadGenRef.current === gen) setError(String(e));
+      });
+
+    const installedPromise = listInstalledApps(!resetSelection)
+      .then((apps) => {
+        if (loadGenRef.current !== gen) return;
+        installed = apps;
+        const merged = mergePickerItems(openWins, installed, iconCacheRef.current);
+        setItems(merged);
+        setLoading(false);
+        setInstalledScanning(false);
+        void hydrateMissingIcons(merged, gen);
+      })
+      .catch((e) => {
+        if (loadGenRef.current === gen) {
+          setInstalledScanning(false);
+          setLoading(false);
+          setError((cur) => cur ?? String(e));
+        }
+      });
+
+    await Promise.allSettled([openPromise, installedPromise]);
+  };
+
   useEffect(() => {
-    loadApps(true);
+    void loadApps(true);
+    return () => {
+      loadGenRef.current += 1;
+    };
   }, []);
 
   const findSlotName = (exeName: string): string | null => {
@@ -440,10 +522,10 @@ export function SessionPickerModal({
               </div>
               <button
                 onClick={() => loadApps(false)}
-                disabled={loading}
+                disabled={installedScanning}
                 className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 hover:bg-zinc-800 cursor-pointer"
               >
-                <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
+                <RefreshCw className={`h-3 w-3 ${installedScanning ? "animate-spin" : ""}`} />
                 Refresh
               </button>
             </div>
@@ -457,16 +539,21 @@ export function SessionPickerModal({
             </div>
           )}
 
-          {loading ? (
+          {loading && items.length === 0 ? (
             <div className="py-12 text-center text-sm text-zinc-400">
               Scanning running &amp; installed apps...
             </div>
-          ) : filteredItems.length === 0 ? (
+          ) : filteredItems.length === 0 && !installedScanning ? (
             <div className="py-12 text-center text-sm text-zinc-500">
               No matching apps found.
             </div>
           ) : (
             <div className="space-y-5">
+              {installedScanning && (
+                <div className="flex items-center justify-between rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-3 py-1.5 text-[11px] text-emerald-300">
+                  <span>Showing open apps — loading installed app catalog...</span>
+                </div>
+              )}
               {/* Section 1: Selected / Allowed Apps */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between px-1">
@@ -566,7 +653,7 @@ export function SessionPickerModal({
             </button>
             <button
               onClick={handleConfirm}
-              disabled={submitting || loading}
+              disabled={submitting || (loading && items.length === 0)}
               className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-50 cursor-pointer"
             >
               <Lock className="h-3.5 w-3.5" />

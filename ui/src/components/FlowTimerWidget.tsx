@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { emit } from "@tauri-apps/api/event";
+import { LogicalSize } from "@tauri-apps/api/dpi";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { BarChart3, Coffee, MoreVertical, Pause, Play, RotateCcw, Square } from "lucide-react";
 import {
   getLiveState,
@@ -10,10 +12,69 @@ import {
 import type { DaemonStatePayload } from "../types";
 import { formatHMS } from "../utils/format";
 
+type ResizeDirection = Parameters<
+  ReturnType<typeof getCurrentWebviewWindow>["startResizeDragging"]
+>[0];
+
+const WIDGET_SIZE_KEY = "slotlock.widgetSize.v1";
+
+const RESIZE_HANDLES: { dir: ResizeDirection; className: string; ariaLabel: string }[] = [
+  {
+    dir: "North",
+    className: "left-3 right-3 top-0 h-2.5 cursor-n-resize",
+    ariaLabel: "Resize top edge",
+  },
+  {
+    dir: "South",
+    className: "left-3 right-3 bottom-0 h-2.5 cursor-s-resize",
+    ariaLabel: "Resize bottom edge",
+  },
+  {
+    dir: "West",
+    className: "top-3 bottom-3 left-0 w-2.5 cursor-w-resize",
+    ariaLabel: "Resize left edge",
+  },
+  {
+    dir: "East",
+    className: "top-3 bottom-3 right-0 w-2.5 cursor-e-resize",
+    ariaLabel: "Resize right edge",
+  },
+  {
+    dir: "NorthWest",
+    className: "top-0 left-0 h-4 w-4 cursor-nwse-resize",
+    ariaLabel: "Resize top-left corner",
+  },
+  {
+    dir: "NorthEast",
+    className: "top-0 right-0 h-4 w-4 cursor-nesw-resize",
+    ariaLabel: "Resize top-right corner",
+  },
+  {
+    dir: "SouthWest",
+    className: "bottom-0 left-0 h-4 w-4 cursor-nesw-resize",
+    ariaLabel: "Resize bottom-left corner",
+  },
+  {
+    dir: "SouthEast",
+    className: "bottom-0 right-0 h-4 w-4 cursor-nwse-resize",
+    ariaLabel: "Resize bottom-right corner",
+  },
+];
+
+function startWidgetResize(dir: ResizeDirection, e: React.MouseEvent) {
+  e.preventDefault();
+  e.stopPropagation();
+  void getCurrentWebviewWindow()
+    .startResizeDragging(dir)
+    .catch(() => {});
+}
+
 export function FlowTimerWidget() {
   const [st, setSt] = useState<DaemonStatePayload | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmKill, setConfirmKill] = useState(false);
+  const [cardSize, setCardSize] = useState({ w: 268, h: 184 });
+  const cardRef = useRef<HTMLDivElement | null>(null);
   const prevPhaseRef = useRef<string | undefined>(undefined);
   const lastSummaryIdRef = useRef<string | null>(null);
 
@@ -46,6 +107,58 @@ export function FlowTimerWidget() {
     refresh();
     const id = setInterval(refresh, 1000);
     return () => clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(WIDGET_SIZE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { width?: number; height?: number };
+        const w = Number(parsed?.width);
+        const h = Number(parsed?.height);
+        if (Number.isFinite(w) && Number.isFinite(h) && w >= 210 && h >= 152 && w <= 640 && h <= 480) {
+          void getCurrentWebviewWindow()
+            .setSize(new LogicalSize(Math.round(w), Math.round(h)))
+            .catch(() => {});
+        }
+      }
+    } catch {
+      // ignore invalid saved widget dimensions
+    }
+
+    let saveTimer: ReturnType<typeof setTimeout> | null = null;
+    const onResize = () => {
+      if (saveTimer) clearTimeout(saveTimer);
+      saveTimer = setTimeout(() => {
+        try {
+          localStorage.setItem(
+            WIDGET_SIZE_KEY,
+            JSON.stringify({ width: window.innerWidth, height: window.innerHeight })
+          );
+        } catch {
+          // ignore storage quota errors
+        }
+      }, 200);
+    };
+    window.addEventListener("resize", onResize);
+
+    const el = cardRef.current;
+    const ro =
+      el && typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver((entries) => {
+            const rect = entries[0]?.contentRect;
+            if (rect && rect.width > 0 && rect.height > 0) {
+              setCardSize({ w: rect.width, h: rect.height });
+            }
+          })
+        : null;
+    if (el && ro) ro.observe(el);
+
+    return () => {
+      if (saveTimer) clearTimeout(saveTimer);
+      window.removeEventListener("resize", onResize);
+      ro?.disconnect();
+    };
   }, []);
 
   const phase = st?.flow_phase ?? "idle";
@@ -114,9 +227,32 @@ export function FlowTimerWidget() {
     await refresh();
   };
 
+  const scale = Math.max(
+    0.75,
+    Math.min(2.25, Math.min(cardSize.w / 264, cardSize.h / 180))
+  );
+  const timerFontPx = Math.round(33 * scale);
+  const labelFontPx = Math.round(12 * Math.min(1.5, Math.max(0.88, scale)));
+  const statusFontPx = Math.round(10 * Math.min(1.35, Math.max(0.9, scale)));
+  const ctlScale = Math.min(1.45, Math.max(0.88, scale));
+  const dotHeightPx = Math.max(5, Math.round(6 * Math.min(1.4, ctlScale)));
+
   return (
-    <div className="flex h-screen w-screen items-center justify-center bg-transparent p-3 select-none">
-      <div className="relative flex h-full w-full flex-col justify-between rounded-[22px] border border-zinc-900/12 bg-[#f7faf8] px-3.5 py-2.5 text-zinc-900 shadow-[0_4px_12px_rgba(15,23,42,0.18)]">
+    <div className="group relative flex h-screen w-screen items-center justify-center bg-transparent p-2.5 select-none">
+      {/* Native-feeling frameless resize zones across all 4 sides and 4 corners */}
+      {RESIZE_HANDLES.map((h) => (
+        <div
+          key={h.dir}
+          aria-label={h.ariaLabel}
+          onMouseDown={(e) => startWidgetResize(h.dir, e)}
+          className={`fixed z-40 bg-black/[0.004] ${h.className}`}
+        />
+      ))}
+
+      <div
+        ref={cardRef}
+        className="relative flex h-full w-full flex-col justify-between overflow-hidden rounded-[22px] border border-zinc-900/12 bg-[#f7faf8] px-3.5 py-2.5 text-zinc-900 shadow-[0_4px_12px_rgba(15,23,42,0.18)]"
+      >
         {/* Top bar (draggable region) */}
         <div
           data-tauri-drag-region
@@ -136,7 +272,8 @@ export function FlowTimerWidget() {
             />
             <span
               data-tauri-drag-region
-              className="text-[10px] font-medium text-zinc-500"
+              style={{ fontSize: `${statusFontPx}px` }}
+              className="font-medium text-zinc-500"
             >
               {phase === "flow_running"
                 ? "Locked"
@@ -174,36 +311,38 @@ export function FlowTimerWidget() {
           </div>
         </div>
 
-        {/* Center label + big timer + 4 progress dots */}
+        {/* Center label + scalable timer + 4 progress dots */}
         <div
           data-tauri-drag-region
-          className="flex flex-col items-center justify-center cursor-move"
+          className="flex flex-1 flex-col items-center justify-center cursor-move"
         >
           <span
             data-tauri-drag-region
-            className="text-xs font-medium tracking-wide text-zinc-600"
+            style={{ fontSize: `${labelFontPx}px` }}
+            className="font-medium tracking-wide text-zinc-600"
           >
             {label}
           </span>
           <div
             data-tauri-drag-region
-            className="text-[33px] font-semibold leading-none tracking-tight text-zinc-950 tabular-nums"
+            style={{ fontSize: `${timerFontPx}px` }}
+            className="mt-0.5 font-semibold leading-none tracking-tight text-zinc-950 tabular-nums"
           >
             {formatHMS(displaySecs)}
           </div>
-          <div className="mt-1.5 flex items-center gap-1.5">
+          <div className="mt-2 flex items-center gap-1.5">
             {[0, 1, 2, 3].map((dot) => {
               const filled = dot < cycleCount;
               const active = dot === cycleCount && phase === "flow_running";
               return (
                 <span
                   key={dot}
-                  className={`h-1.5 rounded-full transition-all ${
-                    active
-                      ? "w-4 bg-[#14533c]"
-                      : filled
-                      ? "w-1.5 bg-[#14533c]"
-                      : "w-1.5 bg-zinc-300"
+                  style={{
+                    height: `${dotHeightPx}px`,
+                    width: `${active ? dotHeightPx * 2.6 : dotHeightPx}px`,
+                  }}
+                  className={`rounded-full transition-all ${
+                    active || filled ? "bg-[#14533c]" : "bg-zinc-300"
                   }`}
                 />
               );
@@ -211,11 +350,15 @@ export function FlowTimerWidget() {
           </div>
         </div>
 
-        {/* Controls matching screenshot */}
+        {/* Controls */}
         <div className="flex items-center justify-center gap-2">
           <button
             onClick={handlePrimaryToggle}
-            className="flex h-7 w-7 items-center justify-center rounded-full border border-emerald-900/20 bg-emerald-900/10 text-[#14533c] hover:bg-emerald-900/20 transition cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700/40"
+            style={{
+              height: `${Math.round(28 * ctlScale)}px`,
+              width: `${Math.round(28 * ctlScale)}px`,
+            }}
+            className="flex items-center justify-center rounded-full border border-emerald-900/20 bg-emerald-900/10 text-[#14533c] hover:bg-emerald-900/20 transition cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700/40"
             title={
               phase === "flow_running"
                 ? "Pause Flow"
@@ -234,13 +377,26 @@ export function FlowTimerWidget() {
           {phase !== "idle" && (
             <button
               onClick={requestKillConfirmation}
-              className="inline-flex h-7 items-center gap-1 rounded-full bg-rose-600/10 px-2.5 text-[11px] font-medium text-rose-700 hover:bg-rose-600/20 transition cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-600/40"
+              style={{
+                height: `${Math.round(28 * ctlScale)}px`,
+                fontSize: `${Math.round(11 * Math.min(1.25, ctlScale))}px`,
+              }}
+              className="inline-flex items-center gap-1 rounded-full bg-rose-600/10 px-2.5 font-medium text-rose-700 hover:bg-rose-600/20 transition cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-600/40"
               title="End Flow session"
             >
               <Square className="h-2.5 w-2.5 fill-current" />
               Kill
             </button>
           )}
+        </div>
+
+        {/* Subtle corner resize grip cue */}
+        <div
+          onMouseDown={(e) => startWidgetResize("SouthEast", e)}
+          aria-hidden="true"
+          className="pointer-events-auto absolute bottom-1.5 right-2 flex h-3 w-3 cursor-nwse-resize items-end justify-end opacity-25 transition-opacity group-hover:opacity-65"
+        >
+          <span className="block h-1.5 w-1.5 border-b-[1.5px] border-r-[1.5px] border-zinc-500 rounded-br-[2px]" />
         </div>
 
         {confirmKill && (

@@ -156,6 +156,6 @@ export interface UiSnapshot {
   picker_mode: boolean;
   state: DaemonStatePayload | null;
   config: SlotLockConfig;
-  stats: PeriodStatsSummary;
+  stats?: PeriodStatsSummary | null;
   data_dir: string;
 }

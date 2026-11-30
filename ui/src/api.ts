@@ -14,8 +14,8 @@ export async function getLiveState(): Promise<DaemonStatePayload | null> {
   return invoke<DaemonStatePayload | null>("get_live_state");
 }
 
-export async function getSnapshot(): Promise<UiSnapshot> {
-  return invoke<UiSnapshot>("get_snapshot");
+export async function getSnapshot(includeStats = false): Promise<UiSnapshot> {
+  return invoke<UiSnapshot>("get_snapshot", { includeStats });
 }
 
 export async function queryStats(

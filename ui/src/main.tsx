@@ -1,8 +1,8 @@
 import React, { Suspense, lazy } from "react";
 import ReactDOM from "react-dom/client";
+import App from "./App";
 import "./index.css";
 
-const App = lazy(() => import("./App"));
 const FlowTimerWidget = lazy(() =>
   import("./components/FlowTimerWidget").then((m) => ({ default: m.FlowTimerWidget }))
 );

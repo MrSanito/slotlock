@@ -66,7 +66,7 @@ export default function App() {
 
   const refresh = async (): Promise<UiSnapshot | null> => {
     try {
-      const next = await getSnapshot();
+      const next = await getSnapshot(false);
       setSnapshot(next);
       if (next.daemon_connected) {
         setStartingDaemon(false);
@@ -403,7 +403,7 @@ export default function App() {
 
             {tab === "stats" && (
               <StatsView
-                initialStats={snapshot.stats}
+                initialStats={snapshot.stats ?? null}
                 dataDir={snapshot.data_dir}
                 onToast={showToast}
               />

@@ -13,7 +13,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, SYSTEMTIME};
 use windows::Win32::Graphics::Gdi::{
@@ -50,7 +50,15 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 static PICKER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DAEMON_SPAWN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+static ICON_DISK_INIT: OnceLock<()> = OnceLock::new();
+static INSTALLED_SCAN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static INSTALLED_APPS_CACHE: OnceLock<Mutex<Option<Vec<UiInstalledApp>>>> = OnceLock::new();
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InstalledAppsDiskCache {
+    cached_at_secs: u64,
+    apps: Vec<UiInstalledApp>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiRunningApp {
@@ -662,14 +670,15 @@ fn spawn_daemon_if_needed() -> Result<bool, String> {
         .spawn()
         .map_err(|e| format!("Could not start SlotLock service ({}): {}", exe.display(), e))?;
 
-    for _ in 0..32 {
-        std::thread::sleep(std::time::Duration::from_millis(125));
+    for idx in 0..40 {
+        let wait_ms = if idx < 12 { 40 } else { 100 };
+        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
         if call_pipe(json!({ "type": "get_state" })).is_ok() {
             return Ok(true);
         }
         if let Ok(Some(status)) = child.try_wait() {
             // Brief grace in case another instance won the mutex race and is binding the pipe now.
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            std::thread::sleep(std::time::Duration::from_millis(120));
             if call_pipe(json!({ "type": "get_state" })).is_ok() {
                 return Ok(true);
             }
@@ -698,22 +707,26 @@ fn get_live_state() -> Option<Value> {
 }
 
 #[tauri::command]
-fn get_snapshot() -> Result<UiSnapshot, String> {
+fn get_snapshot(include_stats: Option<bool>) -> Result<UiSnapshot, String> {
     let dir = data_dir()?;
     let dir_str = dir.display().to_string();
     let picker = PICKER_ACTIVE.load(Ordering::Relaxed);
+    let want_stats = include_stats.unwrap_or(false);
 
     if let Ok(state_resp) = call_pipe(json!({ "type": "get_state" })) {
         let config_resp = call_pipe(json!({ "type": "get_config" }))?;
-        let stats_resp = call_pipe(json!({ "type": "query_stats", "granularity": "week", "offset": 0 }))?;
         let config = config_resp
             .get("config")
             .cloned()
             .unwrap_or_else(|| read_offline_config(&dir));
-        let stats = stats_resp
-            .get("summary")
-            .cloned()
-            .unwrap_or_else(|| read_offline_period_stats(&dir, "week", 0));
+        let stats = if want_stats {
+            call_pipe(json!({ "type": "query_stats", "granularity": "week", "offset": 0 }))
+                .ok()
+                .and_then(|resp| resp.get("summary").cloned())
+                .unwrap_or_else(|| read_offline_period_stats(&dir, "week", 0))
+        } else {
+            Value::Null
+        };
         return Ok(UiSnapshot {
             daemon_connected: true,
             picker_mode: picker,
@@ -724,12 +737,18 @@ fn get_snapshot() -> Result<UiSnapshot, String> {
         });
     }
 
+    let stats = if want_stats {
+        read_offline_period_stats(&dir, "week", 0)
+    } else {
+        Value::Null
+    };
+
     Ok(UiSnapshot {
         daemon_connected: false,
         picker_mode: picker,
         state: None,
         config: read_offline_config(&dir),
-        stats: read_offline_period_stats(&dir, "week", 0),
+        stats,
         data_dir: dir_str,
     })
 }
@@ -751,6 +770,9 @@ fn query_stats(granularity: String, offset: i32) -> Result<Value, String> {
 
 #[tauri::command]
 fn send_daemon_action(action: Value) -> Result<Value, String> {
+    if let Ok(resp) = call_pipe(action.clone()) {
+        return Ok(resp);
+    }
     let _ = spawn_daemon_if_needed();
     call_pipe(action)
 }
@@ -783,8 +805,13 @@ fn set_config(config: Value) -> Result<Value, String> {
 
 #[tauri::command]
 fn list_running_apps() -> Result<Vec<UiRunningApp>, String> {
-    let _ = spawn_daemon_if_needed();
-    let resp = call_pipe(json!({ "type": "list_running_apps" }))?;
+    let resp = match call_pipe(json!({ "type": "list_running_apps" })) {
+        Ok(r) => r,
+        Err(_) => {
+            let _ = spawn_daemon_if_needed();
+            call_pipe(json!({ "type": "list_running_apps" }))?
+        }
+    };
     let Some(apps_val) = resp.get("apps") else {
         return Ok(Vec::new());
     };
@@ -800,8 +827,13 @@ fn list_running_apps() -> Result<Vec<UiRunningApp>, String> {
 
 #[tauri::command]
 fn list_open_windows() -> Result<Vec<UiOpenWindow>, String> {
-    let _ = spawn_daemon_if_needed();
-    let resp = call_pipe(json!({ "type": "list_open_windows" }))?;
+    let resp = match call_pipe(json!({ "type": "list_open_windows" })) {
+        Ok(r) => r,
+        Err(_) => {
+            let _ = spawn_daemon_if_needed();
+            call_pipe(json!({ "type": "list_open_windows" }))?
+        }
+    };
     let Some(wins_val) = resp.get("windows") else {
         return Ok(Vec::new());
     };
@@ -993,73 +1025,242 @@ fn resolve_squirrel_target(target_path: &str, args: &str) -> String {
     target_path.to_string()
 }
 
+fn collect_lnk_files_shallow(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("lnk"))
+            .unwrap_or(false)
+        {
+            out.push(p);
+        }
+    }
+}
+
+fn read_lnk_cstr(slice: &[u8]) -> Option<String> {
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    let raw = &slice[..end];
+    if raw.is_empty() || !raw.is_ascii() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(raw).into_owned())
+}
+
+fn read_lnk_wstr(slice: &[u8]) -> Option<String> {
+    let mut u16s = Vec::new();
+    for pair in slice.chunks_exact(2) {
+        let ch = u16::from_le_bytes([pair[0], pair[1]]);
+        if ch == 0 {
+            break;
+        }
+        u16s.push(ch);
+    }
+    if u16s.is_empty() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&u16s))
+}
+
+fn skip_or_read_lnk_string(data: &[u8], off: &mut usize, is_unicode: bool, capture: bool) -> Option<String> {
+    if *off + 2 > data.len() {
+        return None;
+    }
+    let count = u16::from_le_bytes([data[*off], data[*off + 1]]) as usize;
+    *off += 2;
+    let byte_len = count.saturating_mul(if is_unicode { 2 } else { 1 });
+    if *off + byte_len > data.len() {
+        *off = data.len();
+        return None;
+    }
+    let slice = &data[*off..*off + byte_len];
+    *off += byte_len;
+    if !capture {
+        return None;
+    }
+    if is_unicode {
+        let u16s: Vec<u16> = slice
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        Some(String::from_utf16_lossy(&u16s))
+    } else if slice.is_ascii() {
+        Some(String::from_utf8_lossy(slice).into_owned())
+    } else {
+        None
+    }
+}
+
+fn try_parse_lnk_fast(path: &Path) -> Option<String> {
+    let data = fs::read(path).ok()?;
+    if data.len() < 76 {
+        return None;
+    }
+    let hdr_size = u32::from_le_bytes(data[0..4].try_into().ok()?);
+    if hdr_size != 76 {
+        return None;
+    }
+    let flags = u32::from_le_bytes(data[20..24].try_into().ok()?);
+    let has_id_list = (flags & 0x01) != 0;
+    let has_link_info = (flags & 0x02) != 0;
+    let has_name = (flags & 0x04) != 0;
+    let has_rel = (flags & 0x08) != 0;
+    let has_work = (flags & 0x10) != 0;
+    let has_args = (flags & 0x20) != 0;
+    let is_unicode = (flags & 0x80) != 0;
+
+    if !has_link_info {
+        return None;
+    }
+
+    let mut off = 76usize;
+    if has_id_list {
+        if off + 2 > data.len() {
+            return None;
+        }
+        let id_len = u16::from_le_bytes([data[off], data[off + 1]]) as usize;
+        off += 2 + id_len;
+    }
+
+    if off + 28 > data.len() {
+        return None;
+    }
+    let info_size = u32::from_le_bytes(data[off..off + 4].try_into().ok()?) as usize;
+    if info_size < 28 || off + info_size > data.len() {
+        return None;
+    }
+    let info_hdr_size = u32::from_le_bytes(data[off + 4..off + 8].try_into().ok()?) as usize;
+    let info_flags = u32::from_le_bytes(data[off + 8..off + 12].try_into().ok()?);
+    if (info_flags & 0x01) == 0 {
+        return None;
+    }
+    let info_slice = &data[off..off + info_size];
+    let mut raw_target: Option<String> = None;
+    if info_hdr_size >= 36 && info_slice.len() >= 36 {
+        let uni_off = u32::from_le_bytes(info_slice[28..32].try_into().ok()?) as usize;
+        if uni_off > 0 && uni_off < info_slice.len() {
+            raw_target = read_lnk_wstr(&info_slice[uni_off..]);
+        }
+    }
+    if raw_target.is_none() {
+        let ansi_off = u32::from_le_bytes(info_slice[16..20].try_into().ok()?) as usize;
+        if ansi_off > 0 && ansi_off < info_slice.len() {
+            raw_target = read_lnk_cstr(&info_slice[ansi_off..]);
+        }
+    }
+    let raw_target = raw_target?;
+    let expanded = expand_env_vars_simple(&raw_target);
+    off += info_size;
+
+    let final_target = if expanded.to_ascii_lowercase().ends_with("\\update.exe") && has_args {
+        if has_name {
+            skip_or_read_lnk_string(&data, &mut off, is_unicode, false);
+        }
+        if has_rel {
+            skip_or_read_lnk_string(&data, &mut off, is_unicode, false);
+        }
+        if has_work {
+            skip_or_read_lnk_string(&data, &mut off, is_unicode, false);
+        }
+        let args = skip_or_read_lnk_string(&data, &mut off, is_unicode, true).unwrap_or_default();
+        resolve_squirrel_target(&expanded, &args)
+    } else {
+        expanded
+    };
+
+    if Path::new(&final_target).exists() {
+        Some(final_target)
+    } else {
+        None
+    }
+}
+
 fn scan_shortcut_apps(map: &mut HashMap<String, (String, String)>) {
-    let mut dirs = Vec::new();
+    let mut start_menu_dirs = Vec::new();
     if let Some(pd) = std::env::var_os("ProgramData") {
-        dirs.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
+        start_menu_dirs.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
     }
     if let Some(base) = BaseDirs::new() {
-        dirs.push(base.config_dir().join(r"Microsoft\Windows\Start Menu\Programs"));
-        if let Some(desk) = directories::UserDirs::new().and_then(|u| u.desktop_dir().map(Path::to_path_buf)) {
-            dirs.push(desk);
-        }
+        start_menu_dirs.push(base.config_dir().join(r"Microsoft\Windows\Start Menu\Programs"));
     }
 
     let mut lnks = Vec::new();
-    for d in dirs {
+    for d in start_menu_dirs {
         collect_lnk_files_recursive(&d, 0, &mut lnks);
+    }
+    // Check Desktop top-level only (avoid slow deep Desktop / OneDrive subfolder recursion).
+    if let Some(desk) = directories::UserDirs::new().and_then(|u| u.desktop_dir().map(Path::to_path_buf)) {
+        collect_lnk_files_shallow(&desk, &mut lnks);
     }
     if lnks.is_empty() {
         return;
     }
 
-    let resolved: Vec<(String, String)> = std::thread::spawn(move || {
-        let mut results = Vec::new();
-        unsafe {
-            let co_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-            if let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) {
-                if let Ok(persist) = link.cast::<IPersistFile>() {
-                    let mut path_buf = vec![0u16; 512];
-                    let mut arg_buf = vec![0u16; 512];
-                    for lnk_path in lnks {
-                        let wide = to_wide_null(&lnk_path.display().to_string());
-                        if persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).is_err() {
-                            continue;
-                        }
-                        path_buf.fill(0);
-                        if link
-                            .GetPath(&mut path_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
-                            .is_err()
-                        {
-                            continue;
-                        }
-                        let raw_len = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
-                        if raw_len == 0 {
-                            continue;
-                        }
-                        let raw_target = String::from_utf16_lossy(&path_buf[..raw_len]);
-                        let expanded = expand_env_vars_simple(&raw_target);
+    let mut com_fallback = Vec::new();
+    let mut resolved = Vec::with_capacity(lnks.len());
+    for lnk_path in lnks {
+        if let Some(target) = try_parse_lnk_fast(&lnk_path) {
+            if let Some(stem) = lnk_path.file_stem() {
+                resolved.push((stem.to_string_lossy().into_owned(), target));
+            }
+        } else {
+            com_fallback.push(lnk_path);
+        }
+    }
 
-                        arg_buf.fill(0);
-                        let _ = link.GetArguments(&mut arg_buf);
-                        let arg_len = arg_buf.iter().position(|&c| c == 0).unwrap_or(0);
-                        let args = String::from_utf16_lossy(&arg_buf[..arg_len]);
-                        let final_target = resolve_squirrel_target(&expanded, &args);
+    if !com_fallback.is_empty() {
+        let com_resolved: Vec<(String, String)> = std::thread::spawn(move || {
+            let mut results = Vec::new();
+            unsafe {
+                let co_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+                if let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) {
+                    if let Ok(persist) = link.cast::<IPersistFile>() {
+                        let mut path_buf = vec![0u16; 512];
+                        let mut arg_buf = vec![0u16; 512];
+                        for lnk_path in com_fallback {
+                            let wide = to_wide_null(&lnk_path.display().to_string());
+                            if persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).is_err() {
+                                continue;
+                            }
+                            path_buf.fill(0);
+                            if link
+                                .GetPath(&mut path_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+                                .is_err()
+                            {
+                                continue;
+                            }
+                            let raw_len = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                            if raw_len == 0 {
+                                continue;
+                            }
+                            let raw_target = String::from_utf16_lossy(&path_buf[..raw_len]);
+                            let expanded = expand_env_vars_simple(&raw_target);
 
-                        if let Some(stem) = lnk_path.file_stem() {
-                            results.push((stem.to_string_lossy().into_owned(), final_target));
+                            arg_buf.fill(0);
+                            let _ = link.GetArguments(&mut arg_buf);
+                            let arg_len = arg_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                            let args = String::from_utf16_lossy(&arg_buf[..arg_len]);
+                            let final_target = resolve_squirrel_target(&expanded, &args);
+
+                            if let Some(stem) = lnk_path.file_stem() {
+                                results.push((stem.to_string_lossy().into_owned(), final_target));
+                            }
                         }
                     }
                 }
+                if co_ok {
+                    CoUninitialize();
+                }
             }
-            if co_ok {
-                CoUninitialize();
-            }
-        }
-        results
-    })
-    .join()
-    .unwrap_or_default();
+            results
+        })
+        .join()
+        .unwrap_or_default();
+        resolved.extend(com_resolved);
+    }
 
     for (display_name, exe_path) in resolved {
         if !Path::new(&exe_path).exists() {
@@ -1185,6 +1386,55 @@ fn friendly_uwp_name(raw_display: &str, pkg_id: &str, exe_name: &str) -> String 
     pkg_id.split('_').next().unwrap_or(pkg_id).to_string()
 }
 
+fn is_skippable_store_pkg_id(pkg_id: &str) -> bool {
+    let lower = pkg_id.to_ascii_lowercase();
+    if lower.contains("_neutral_") {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "microsoft.vclibs",
+        "microsoft.net.",
+        "microsoft.ui.",
+        "microsoft.directx",
+        "microsoft.winappruntime",
+        "microsoft.windowsappruntime",
+        "microsoft.advertising",
+        "microsoft.services.",
+        "microsoft.languageexperiencepack",
+        "microsoft.heifimageextension",
+        "microsoft.hevcvideoextension",
+        "microsoft.vp9videoextensions",
+        "microsoft.webmediaextensions",
+        "microsoft.webpimageextension",
+        "microsoft.av1videoextension",
+        "microsoft.rawimageextension",
+        "microsoft.mpeg2videoextension",
+        "microsoftwindows.client.",
+        "microsoft.windows.cloudexperiencehost",
+        "microsoft.windows.contentdeliverymanager",
+        "microsoft.windows.parentalcontrols",
+        "microsoft.windows.peopleexperiencehost",
+        "microsoft.windows.shellexperiencehost",
+        "microsoft.windows.startmenuexperiencehost",
+        "microsoft.windows.search",
+        "microsoft.xboxgamecallableui",
+        "microsoft.asynctextservice",
+        "microsoft.creddialoghost",
+        "microsoft.ecapp",
+        "microsoft.lockapp",
+        "microsoft.win32webviewhost",
+        "microsoft.bioenrollment",
+        "microsoft.aad.",
+        "microsoft.accountscontrol",
+        "microsoft.windows.oobe",
+        "microsoft.windows.sechealthui",
+        "ncsiuwpapp",
+        "windows.cbspreview",
+        "windows.printdialog",
+    ];
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
 fn scan_store_packages(map: &mut HashMap<String, (String, String)>) {
     let sub = to_wide_null(
         r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
@@ -1222,6 +1472,9 @@ fn scan_store_packages(map: &mut HashMap<String, (String, String)>) {
             }
             idx += 1;
             let pkg_id = String::from_utf16_lossy(&name_buf[..len as usize]);
+            if is_skippable_store_pkg_id(&pkg_id) {
+                continue;
+            }
             let wide_sub = to_wide_null(&pkg_id);
             let mut sub_hkey = HKEY::default();
             if RegOpenKeyExW(parent, PCWSTR(wide_sub.as_ptr()), Some(0), KEY_READ, &mut sub_hkey).is_ok() {
@@ -1261,18 +1514,58 @@ fn scan_store_packages(map: &mut HashMap<String, (String, String)>) {
     }
 }
 
-#[tauri::command]
-fn list_installed_apps(force_refresh: Option<bool>) -> Vec<UiInstalledApp> {
-    let force = force_refresh.unwrap_or(false);
-    let cache = INSTALLED_APPS_CACHE.get_or_init(|| Mutex::new(None));
-    if !force {
-        if let Ok(guard) = cache.lock() {
-            if let Some(cached) = guard.as_ref() {
-                return cached.clone();
+fn attach_cached_icons(items: &mut [UiInstalledApp]) {
+    ensure_icon_disk_cache_loaded();
+    let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        for item in items.iter_mut() {
+            if item.icon_data_url.is_none() {
+                let key = item.exe_path.trim().to_ascii_lowercase();
+                if let Some(Some(url)) = guard.get(&key) {
+                    item.icon_data_url = Some(url.clone());
+                }
             }
         }
     }
+}
 
+fn installed_apps_cache_path() -> Option<PathBuf> {
+    data_dir().ok().map(|d| d.join("installed_apps_cache.json"))
+}
+
+fn load_installed_apps_disk_cache() -> Option<InstalledAppsDiskCache> {
+    let path = installed_apps_cache_path()?;
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<InstalledAppsDiskCache>(&raw).ok()
+}
+
+fn save_installed_apps_disk_cache(apps: &[UiInstalledApp]) {
+    let Some(path) = installed_apps_cache_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let metadata_only: Vec<UiInstalledApp> = apps
+        .iter()
+        .map(|a| UiInstalledApp {
+            exe_name: a.exe_name.clone(),
+            display_name: a.display_name.clone(),
+            exe_path: a.exe_path.clone(),
+            icon_data_url: None,
+            is_protected_devtool: a.is_protected_devtool,
+        })
+        .collect();
+    let payload = InstalledAppsDiskCache {
+        cached_at_secs: unix_now(),
+        apps: metadata_only,
+    };
+    if let Ok(json) = serde_json::to_string(&payload) {
+        let _ = fs::write(path, json);
+    }
+}
+
+fn discover_installed_apps_fast() -> Vec<UiInstalledApp> {
     let mut discovered: HashMap<String, (String, String)> = HashMap::new();
     scan_shortcut_apps(&mut discovered);
     scan_store_packages(&mut discovered);
@@ -1287,12 +1580,11 @@ fn list_installed_apps(force_refresh: Option<bool>) -> Vec<UiInstalledApp> {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| display_name.clone());
             let protected = is_protected_devtool_client(&exe_name, &exe_path);
-            let icon = extract_exe_icon_data_url(&exe_path);
             UiInstalledApp {
                 exe_name,
                 display_name,
                 exe_path,
-                icon_data_url: icon,
+                icon_data_url: None,
                 is_protected_devtool: protected,
             }
         })
@@ -1303,7 +1595,66 @@ fn list_installed_apps(force_refresh: Option<bool>) -> Vec<UiInstalledApp> {
             .to_ascii_lowercase()
             .cmp(&b.display_name.to_ascii_lowercase())
     });
+    save_installed_apps_disk_cache(&items);
+    attach_cached_icons(&mut items);
+    items
+}
 
+#[tauri::command]
+fn list_installed_apps(force_refresh: Option<bool>) -> Vec<UiInstalledApp> {
+    let force = force_refresh.unwrap_or(false);
+    let cache = INSTALLED_APPS_CACHE.get_or_init(|| Mutex::new(None));
+    if !force {
+        if let Ok(guard) = cache.lock() {
+            if let Some(cached) = guard.as_ref() {
+                let mut cloned = cached.clone();
+                attach_cached_icons(&mut cloned);
+                return cloned;
+            }
+        }
+    }
+
+    let scan_lock = INSTALLED_SCAN_LOCK.get_or_init(|| Mutex::new(()));
+    let _scan_guard = scan_lock.lock().ok();
+
+    if !force {
+        if let Ok(guard) = cache.lock() {
+            if let Some(cached) = guard.as_ref() {
+                let mut cloned = cached.clone();
+                attach_cached_icons(&mut cloned);
+                return cloned;
+            }
+        }
+        if let Some(disk) = load_installed_apps_disk_cache() {
+            let age = unix_now().saturating_sub(disk.cached_at_secs);
+            if !disk.apps.is_empty() && age < 86_400 {
+                let mut items = disk.apps;
+                attach_cached_icons(&mut items);
+                if let Ok(mut guard) = cache.lock() {
+                    *guard = Some(items.clone());
+                }
+                if age > 300 {
+                    std::thread::Builder::new()
+                        .name("slotlock-apps-refresh".to_string())
+                        .spawn(|| {
+                            let _guard = INSTALLED_SCAN_LOCK
+                                .get_or_init(|| Mutex::new(()))
+                                .lock()
+                                .ok();
+                            let fresh = discover_installed_apps_fast();
+                            let cache = INSTALLED_APPS_CACHE.get_or_init(|| Mutex::new(None));
+                            if let Ok(mut guard) = cache.lock() {
+                                *guard = Some(fresh);
+                            }
+                        })
+                        .ok();
+                }
+                return items;
+            }
+        }
+    }
+
+    let items = discover_installed_apps_fast();
     if let Ok(mut guard) = cache.lock() {
         *guard = Some(items.clone());
     }
@@ -1349,10 +1700,34 @@ fn export_history_backup() -> Result<Value, String> {
     Ok(json!({ "csv_path": csv, "json_path": "" }))
 }
 
+fn ensure_flow_timer_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
+    if let Some(win) = app.get_webview_window("flow-timer") {
+        return Some(win);
+    }
+    WebviewWindowBuilder::new(
+        app,
+        "flow-timer",
+        WebviewUrl::App("index.html?window=timer".into()),
+    )
+    .title("SlotLock Flow")
+    .inner_size(288.0, 204.0)
+    .min_inner_size(210.0, 152.0)
+    .max_inner_size(640.0, 480.0)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .resizable(true)
+    .skip_taskbar(true)
+    .visible(false)
+    .shadow(false)
+    .build()
+    .ok()
+}
+
 #[tauri::command]
 fn show_flow_timer(app: tauri::AppHandle, hide_main: bool) {
     PICKER_ACTIVE.store(false, Ordering::Relaxed);
-    if let Some(timer_win) = app.get_webview_window("flow-timer") {
+    if let Some(timer_win) = ensure_flow_timer_window(&app) {
         let _ = timer_win.show();
         let _ = timer_win.set_always_on_top(true);
         let _ = timer_win.set_focus();
@@ -1455,19 +1830,54 @@ fn try_extract_uwp_logo_data_url(exe_path: &str) -> Option<String> {
     None
 }
 
-fn extract_exe_icon_data_url(exe_path: &str) -> Option<String> {
-    let key = exe_path.trim().to_ascii_lowercase();
-    if key.is_empty() {
-        return None;
-    }
-    let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(cached) = guard.get(&key) {
-            return cached.clone();
-        }
-    }
+fn app_icons_cache_path() -> Option<PathBuf> {
+    data_dir().ok().map(|d| d.join("app_icons_cache.json"))
+}
 
-    let extracted = try_extract_uwp_logo_data_url(exe_path).or_else(|| {
+fn ensure_icon_disk_cache_loaded() {
+    ICON_DISK_INIT.get_or_init(|| {
+        let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let Some(path) = app_icons_cache_path() else {
+            return;
+        };
+        let Ok(raw) = fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(disk_map) = serde_json::from_str::<HashMap<String, String>>(&raw) else {
+            return;
+        };
+        if let Ok(mut guard) = cache.lock() {
+            for (k, v) in disk_map.into_iter().take(1024) {
+                guard.entry(k).or_insert(Some(v));
+            }
+        }
+    });
+}
+
+fn persist_icon_disk_cache() {
+    let Some(path) = app_icons_cache_path() else {
+        return;
+    };
+    let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let snapshot: HashMap<String, String> = {
+        let Ok(guard) = cache.lock() else {
+            return;
+        };
+        guard
+            .iter()
+            .filter_map(|(k, v)| v.as_ref().map(|url| (k.clone(), url.clone())))
+            .collect()
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(&snapshot) {
+        let _ = fs::write(path, json);
+    }
+}
+
+fn extract_exe_icon_uncached(exe_path: &str) -> Option<String> {
+    try_extract_uwp_logo_data_url(exe_path).or_else(|| {
         let wide = to_wide_null(exe_path);
         unsafe {
             let mut shfi = SHFILEINFOW::default();
@@ -1485,10 +1895,26 @@ fn extract_exe_icon_data_url(exe_path: &str) -> Option<String> {
             let _ = DestroyIcon(shfi.hIcon);
             data_url
         }
-    });
+    })
+}
+
+fn extract_exe_icon_data_url(exe_path: &str) -> Option<String> {
+    let key = exe_path.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    ensure_icon_disk_cache_loaded();
+    let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(&key) {
+            return cached.clone();
+        }
+    }
+
+    let extracted = extract_exe_icon_uncached(exe_path);
 
     if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 256 {
+        if guard.len() >= 1024 {
             guard.clear();
         }
         guard.insert(key, extracted.clone());
@@ -1498,14 +1924,82 @@ fn extract_exe_icon_data_url(exe_path: &str) -> Option<String> {
 
 #[tauri::command]
 fn get_app_icons(paths: Vec<String>) -> HashMap<String, String> {
+    ensure_icon_disk_cache_loaded();
+    let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut out = HashMap::new();
-    for path in paths {
-        if path.trim().is_empty() || out.contains_key(&path) {
-            continue;
+    let mut missing: Vec<String> = Vec::new();
+    let mut seen_norm: HashSet<String> = HashSet::new();
+
+    {
+        let Ok(guard) = cache.lock() else {
+            return out;
+        };
+        for path in &paths {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            if let Some(cached_opt) = guard.get(&key) {
+                if let Some(url) = cached_opt {
+                    out.insert(path.clone(), url.clone());
+                }
+            } else if seen_norm.insert(key) {
+                missing.push(path.clone());
+            }
         }
-        if let Some(url) = extract_exe_icon_data_url(&path) {
-            out.insert(path, url);
+    }
+
+    if missing.is_empty() {
+        return out;
+    }
+
+    let worker_count = missing.len().clamp(1, 4);
+    let chunk_size = missing.len().div_ceil(worker_count);
+    let mut newly_extracted: Vec<(String, Option<String>)> = Vec::with_capacity(missing.len());
+    let results_lock = Mutex::new(&mut newly_extracted);
+
+    std::thread::scope(|s| {
+        for chunk in missing.chunks(chunk_size) {
+            let lock_ref = &results_lock;
+            s.spawn(move || {
+                let co_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+                let mut local = Vec::with_capacity(chunk.len());
+                for p in chunk {
+                    let url = extract_exe_icon_uncached(p);
+                    local.push((p.clone(), url));
+                }
+                if co_ok {
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+                if let Ok(mut target) = lock_ref.lock() {
+                    target.extend(local);
+                }
+            });
         }
+    });
+
+    let mut any_new_icon = false;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() + newly_extracted.len() >= 1024 {
+            guard.clear();
+        }
+        for (path, url_opt) in newly_extracted {
+            let key = path.trim().to_ascii_lowercase();
+            if let Some(url) = url_opt {
+                out.insert(path, url.clone());
+                guard.insert(key, Some(url));
+                any_new_icon = true;
+            } else {
+                guard.insert(key, None);
+            }
+        }
+    }
+
+    if any_new_icon {
+        persist_icon_disk_cache();
     }
     out
 }
@@ -1778,7 +2272,7 @@ fn spawn_ui_instance_server(app: tauri::AppHandle) {
 
                 match mode.as_str() {
                     "timer" => {
-                        if let Some(timer_win) = app.get_webview_window("flow-timer") {
+                        if let Some(timer_win) = ensure_flow_timer_window(&app) {
                             let _ = timer_win.show();
                             let _ = timer_win.set_always_on_top(true);
                             let _ = timer_win.set_focus();
@@ -1836,11 +2330,36 @@ pub fn run() {
                 if let Some(main_win) = app.get_webview_window("main") {
                     let _ = main_win.hide();
                 }
-                if let Some(timer_win) = app.get_webview_window("flow-timer") {
+                if let Some(timer_win) = ensure_flow_timer_window(&handle) {
                     let _ = timer_win.show();
                     let _ = timer_win.set_always_on_top(true);
                     let _ = timer_win.set_focus();
                 }
+            }
+
+            // Pre-warm installed app metadata + cached icons cleanly right after UI renders.
+            if !timer_mode {
+                let warmup_handle = handle.clone();
+                std::thread::Builder::new()
+                    .name("slotlock-apps-warmup".to_string())
+                    .spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        let apps = list_installed_apps(Some(false));
+                        let _ = warmup_handle.emit("installed-apps-ready", apps.len());
+                        let missing_icon_paths: Vec<String> = apps
+                            .iter()
+                            .filter(|a| a.icon_data_url.is_none() && !a.exe_path.is_empty())
+                            .take(64)
+                            .map(|a| a.exe_path.clone())
+                            .collect();
+                        if !missing_icon_paths.is_empty() {
+                            for chunk in missing_icon_paths.chunks(24) {
+                                let _ = get_app_icons(chunk.to_vec());
+                            }
+                            let _ = warmup_handle.emit("installed-apps-ready", apps.len());
+                        }
+                    })
+                    .ok();
             }
 
             // Auto-start background focus service off the UI thread so window opens immediately.
@@ -1856,7 +2375,7 @@ pub fn run() {
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("idle");
                                     if phase != "idle" {
-                                        if let Some(timer_win) = handle.get_webview_window("flow-timer") {
+                                        if let Some(timer_win) = ensure_flow_timer_window(&handle) {
                                             let _ = timer_win.show();
                                             let _ = timer_win.set_always_on_top(true);
                                         }
@@ -1928,4 +2447,81 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running SlotLock UI");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_pkg_filter_keeps_real_apps_and_skips_frameworks() {
+        assert!(is_skippable_store_pkg_id("Microsoft.VCLibs.140.00.UWPDesktop_14.0.33728.0_x64__8wekyb3d8bbwe"));
+        assert!(is_skippable_store_pkg_id("Microsoft.LanguageExperiencePacken-GB_26100_neutral__8wekyb3d8bbwe"));
+        assert!(is_skippable_store_pkg_id("Microsoft.NET.Native.Runtime.2.2_2.2_x64__8wekyb3d8bbwe"));
+        assert!(!is_skippable_store_pkg_id("Microsoft.WindowsTerminal_1.21.2911.0_x64__8wekyb3d8bbwe"));
+        assert!(!is_skippable_store_pkg_id("5319275A.WhatsAppDesktop_2.24.0.0_x64__cv1g1gvanyjgm"));
+    }
+
+    #[test]
+    fn fast_lnk_parser_reads_local_base_path_and_handles_invalid_input() {
+        let temp_dir = std::env::temp_dir();
+        let bad_path = temp_dir.join("slotlock_test_bad.lnk");
+        fs::write(&bad_path, b"not a link").unwrap();
+        assert!(try_parse_lnk_fast(&bad_path).is_none());
+        let _ = fs::remove_file(&bad_path);
+
+        // Point synthetic LNK at a guaranteed existing executable (current_exe).
+        let target_exe = std::env::current_exe().unwrap();
+        let target_str = target_exe.display().to_string();
+        let mut target_bytes = target_str.as_bytes().to_vec();
+        target_bytes.push(0);
+
+        let link_info_hdr_size: u32 = 28;
+        let local_base_off: u32 = link_info_hdr_size;
+        let link_info_size: u32 = link_info_hdr_size + target_bytes.len() as u32;
+
+        let mut lnk = vec![0u8; 76];
+        lnk[0..4].copy_from_slice(&76u32.to_le_bytes()); // HeaderSize
+        lnk[20..24].copy_from_slice(&0x02u32.to_le_bytes()); // HasLinkInfo
+        lnk.extend_from_slice(&link_info_size.to_le_bytes());
+        lnk.extend_from_slice(&link_info_hdr_size.to_le_bytes());
+        lnk.extend_from_slice(&0x01u32.to_le_bytes()); // VolumeIDAndLocalBasePath
+        lnk.extend_from_slice(&0u32.to_le_bytes()); // VolumeIDOffset
+        lnk.extend_from_slice(&local_base_off.to_le_bytes()); // LocalBasePathOffset
+        lnk.extend_from_slice(&0u32.to_le_bytes());
+        lnk.extend_from_slice(&0u32.to_le_bytes());
+        lnk.extend_from_slice(&target_bytes);
+
+        let good_path = temp_dir.join("slotlock_test_good.lnk");
+        fs::write(&good_path, &lnk).unwrap();
+        let parsed = try_parse_lnk_fast(&good_path);
+        let _ = fs::remove_file(&good_path);
+        assert_eq!(parsed.as_deref(), Some(target_str.as_str()));
+    }
+
+    #[test]
+    fn installed_app_discovery_is_fast() {
+        let t0 = std::time::Instant::now();
+        let mut discovered: HashMap<String, (String, String)> = HashMap::new();
+        scan_shortcut_apps(&mut discovered);
+        let t_lnk = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        scan_store_packages(&mut discovered);
+        let t_uwp = t1.elapsed();
+
+        let t2 = std::time::Instant::now();
+        scan_reg_app_paths(HKEY_CURRENT_USER, &mut discovered);
+        scan_reg_app_paths(HKEY_LOCAL_MACHINE, &mut discovered);
+        let t_reg = t2.elapsed();
+
+        let t3 = std::time::Instant::now();
+        let apps = discover_installed_apps_fast();
+        let t_total = t3.elapsed();
+        println!(
+            "breakdown: lnk={:?}, uwp={:?}, app_paths={:?}, full_discover={:?}, count={}",
+            t_lnk, t_uwp, t_reg, t_total, apps.len()
+        );
+        assert!(t_total.as_secs_f64() < 5.0, "took too long: {:?}", t_total);
+    }
 }

@@ -24,10 +24,27 @@ import type { PeriodBucket, PeriodStatsSummary, StatsGranularity } from "../type
 import { formatDuration } from "../utils/format";
 
 interface Props {
-  initialStats: PeriodStatsSummary;
+  initialStats: PeriodStatsSummary | null;
   dataDir: string;
   onToast: (msg: string) => void;
 }
+
+const EMPTY_STATS: PeriodStatsSummary = {
+  granularity: "week",
+  offset: 0,
+  period_label: "This Week",
+  flows_started: 0,
+  flows_completed: 0,
+  focus_minutes: 0,
+  breaks_started: 0,
+  breaks_completed: 0,
+  break_minutes: 0,
+  blocks_count: 0,
+  all_time_focus_minutes: 0,
+  all_time_flows: 0,
+  buckets: [],
+  top_blocked_apps: [],
+};
 
 type StatsMetric = "minutes" | "sessions";
 type ChartKind = "line" | "bar";
@@ -71,13 +88,13 @@ function ChartTooltip({ active, payload }: CustomTooltipProps) {
 
 export function StatsView({ initialStats, dataDir, onToast }: Props) {
   const [granularity, setGranularity] = useState<StatsGranularity>(
-    initialStats.granularity ?? "week"
+    initialStats?.granularity ?? "week"
   );
   const [metric, setMetric] = useState<StatsMetric>("minutes");
   const [chartKind, setChartKind] = useState<ChartKind>("line");
   const [offset, setOffset] = useState<number>(0);
-  const [stats, setStats] = useState<PeriodStatsSummary>(initialStats);
-  const [loading, setLoading] = useState(false);
+  const [stats, setStats] = useState<PeriodStatsSummary>(initialStats ?? EMPTY_STATS);
+  const [loading, setLoading] = useState(!initialStats);
 
   const loadPeriod = async (g: StatsGranularity, off: number, silent = false) => {
     if (!silent) setLoading(true);
