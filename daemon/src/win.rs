@@ -124,7 +124,7 @@ pub fn inspect_window_flags(hwnd: HWND) -> (bool, bool) {
             size_of::<u32>() as u32,
         );
         if hr.is_ok() && cloaked != 0 {
-            return (false, false);
+            return (false, true);
         }
 
         let title_len = GetWindowTextLengthW(hwnd);

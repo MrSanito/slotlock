@@ -185,6 +185,7 @@ fn main() {
         .expect("failed to spawn worker thread");
 
     unsafe {
+        const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
         let hook_show = SetWinEventHook(
             EVENT_OBJECT_SHOW,
             EVENT_OBJECT_SHOW,
@@ -203,6 +204,15 @@ fn main() {
             0,
             WINEVENT_OUTOFCONTEXT,
         );
+        let hook_uncloaked = SetWinEventHook(
+            EVENT_OBJECT_UNCLOAKED,
+            EVENT_OBJECT_UNCLOAKED,
+            None,
+            Some(on_win_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
@@ -215,6 +225,9 @@ fn main() {
         }
         if !hook_fg.is_invalid() {
             let _ = UnhookWinEvent(hook_fg);
+        }
+        if !hook_uncloaked.is_invalid() {
+            let _ = UnhookWinEvent(hook_uncloaked);
         }
     }
 

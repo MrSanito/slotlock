@@ -25,7 +25,8 @@ use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
-const SPLASH_DELAY_MS: u64 = 1000;
+const SPLASH_DELAY_MS: u64 = 500;
+const SPLASH_MAX_RETRIES: u8 = 2;
 const BRAVE_EXTENSION_MERGE_WAIT_MS: u64 = 1500;
 const EXTENSION_ACTIVE_TTL: Duration = Duration::from_secs(60);
 
@@ -39,6 +40,7 @@ pub enum WorkerEvent {
 enum TaskKind {
     RecheckSplash {
         hwnd: isize,
+        retries_left: u8,
     },
     EnforceBraveAfterMerge {
         hwnd: isize,
@@ -73,6 +75,7 @@ pub struct DaemonRuntime {
     tray: Arc<TrayBridge>,
     scheduled: Vec<ScheduledTask>,
     in_flight_close: HashSet<isize>,
+    ignored_close_hwnds: HashSet<isize>,
     pending_splash: HashSet<isize>,
     waited_brave_hwnds: HashSet<isize>,
     session_temp_free_apps: Vec<String>,
@@ -135,6 +138,7 @@ impl DaemonRuntime {
             tray,
             scheduled: Vec::new(),
             in_flight_close: HashSet::new(),
+            ignored_close_hwnds: HashSet::new(),
             pending_splash: HashSet::new(),
             waited_brave_hwnds: HashSet::new(),
             session_temp_free_apps: expand_allow_with_aliases(restored_allow),
@@ -274,7 +278,7 @@ impl DaemonRuntime {
     fn handle_event(&mut self, ev: WorkerEvent) -> bool {
         match ev {
             WorkerEvent::WinEvent { hwnd } => {
-                self.handle_win_event(hwnd, false);
+                self.handle_win_event(hwnd, None);
                 true
             }
             WorkerEvent::Tray(action) => self.handle_tray_action(action),
@@ -769,6 +773,7 @@ impl DaemonRuntime {
         // Lift enforcement while paused
         self.scheduled.clear();
         self.in_flight_close.clear();
+        self.ignored_close_hwnds.clear();
         save_session(&self.data_dir, &self.session, now);
         stats::save_active_checkpoint(
             &self.data_dir,
@@ -891,6 +896,7 @@ impl DaemonRuntime {
         let planned_secs = (mins as u64) * 60;
         self.scheduled.clear();
         self.in_flight_close.clear();
+        self.ignored_close_hwnds.clear();
         self.pending_splash.clear();
         self.waited_brave_hwnds.clear();
         self.sticky.clear();
@@ -1077,6 +1083,7 @@ impl DaemonRuntime {
         self.sticky.clear();
         self.scheduled.clear();
         self.in_flight_close.clear();
+        self.ignored_close_hwnds.clear();
         self.pending_splash.clear();
         self.waited_brave_hwnds.clear();
         self.session_temp_free_apps.clear();
@@ -1334,6 +1341,7 @@ impl DaemonRuntime {
                     // Lift all restrictions and enter break (or idle if break_minutes == 0)
                     self.scheduled.clear();
                     self.in_flight_close.clear();
+                    self.ignored_close_hwnds.clear();
                     self.pending_splash.clear();
                     self.waited_brave_hwnds.clear();
                     self.sticky.clear();
@@ -1379,6 +1387,9 @@ impl DaemonRuntime {
 
                 // Periodic 30-second checkpoint so power loss/crash never loses focused minutes
                 let elapsed = accumulated_secs.saturating_add(now.saturating_sub(last_resumed_at));
+                if !self.config.enforcement.dry_run && elapsed > 0 && elapsed % 2 == 0 {
+                    self.run_sweep(false);
+                }
                 if elapsed > 0 && elapsed % 15 == 0 {
                     self.record_productive_windows();
                 }
@@ -1462,6 +1473,12 @@ impl DaemonRuntime {
             self.session_strict_allowed_only,
         );
         for (idx, action) in actions.into_iter().enumerate() {
+            if self.in_flight_close.contains(&action.hwnd)
+                || self.waited_brave_hwnds.contains(&action.hwnd)
+                || self.ignored_close_hwnds.contains(&action.hwnd)
+            {
+                continue;
+            }
             if stagger && idx > 0 {
                 self.schedule_task(
                     (idx as u64) * 350,
@@ -1477,22 +1494,46 @@ impl DaemonRuntime {
         }
     }
 
-    fn handle_win_event(&mut self, hwnd_raw: isize, from_splash_retry: bool) {
+    fn schedule_splash_recheck(&mut self, hwnd_raw: isize, splash_retries_left: Option<u8>) {
+        let next_retries = match splash_retries_left {
+            None => {
+                if !self.pending_splash.insert(hwnd_raw) {
+                    return;
+                }
+                SPLASH_MAX_RETRIES
+            }
+            Some(r) if r > 0 => r - 1,
+            Some(_) => return,
+        };
+        self.schedule_task(
+            SPLASH_DELAY_MS,
+            TaskKind::RecheckSplash {
+                hwnd: hwnd_raw,
+                retries_left: next_retries,
+            },
+        );
+    }
+
+    fn handle_win_event(&mut self, hwnd_raw: isize, splash_retries_left: Option<u8>) {
         if !self.session.is_enforcing() {
             return;
         }
         let hwnd = win::hwnd_from_isize(hwnd_raw);
-        let (is_real, empty_title) = win::inspect_window_flags(hwnd);
+        let (is_real, maybe_pending) = win::inspect_window_flags(hwnd);
         if !is_real {
-            if empty_title && !from_splash_retry && self.pending_splash.insert(hwnd_raw) {
-                self.schedule_task(SPLASH_DELAY_MS, TaskKind::RecheckSplash { hwnd: hwnd_raw });
+            if maybe_pending {
+                self.schedule_splash_recheck(hwnd_raw, splash_retries_left);
+            } else {
+                self.pending_splash.remove(&hwnd_raw);
             }
             return;
         }
 
         let Some((exe_name, exe_path)) = win::resolve_window_exe(hwnd) else {
+            self.schedule_splash_recheck(hwnd_raw, splash_retries_left);
             return;
         };
+        self.pending_splash.remove(&hwnd_raw);
 
         // Fast-path protected system/Docker/devtool windows without expensive desktop enumeration.
         if is_protected_system_or_devtool(&exe_name, Some(&exe_path))
@@ -1571,6 +1612,9 @@ impl DaemonRuntime {
         if !self.session.is_enforcing()
             || is_protected_from_kill(&self.config, &self.session_temp_free_apps, app_name)
         {
+            return;
+        }
+        if !self.config.enforcement.dry_run && !win::is_window_alive(hwnd_raw) {
             return;
         }
         let profile_name = self
@@ -1670,14 +1714,16 @@ impl DaemonRuntime {
 
         for task in ready {
             match task.kind {
-                TaskKind::RecheckSplash { hwnd } => {
-                    self.pending_splash.remove(&hwnd);
-                    self.handle_win_event(hwnd, true);
+                TaskKind::RecheckSplash { hwnd, retries_left } => {
+                    if retries_left == 0 {
+                        self.pending_splash.remove(&hwnd);
+                    }
+                    self.handle_win_event(hwnd, Some(retries_left));
                 }
                 TaskKind::EnforceBraveAfterMerge { hwnd } => {
                     self.waited_brave_hwnds.remove(&hwnd);
                     if win::is_window_alive(hwnd) {
-                        self.handle_win_event(hwnd, true);
+                        self.handle_win_event(hwnd, Some(0));
                     }
                 }
                 TaskKind::StaggeredSweep {
@@ -1729,6 +1775,7 @@ impl DaemonRuntime {
                             Some(&app_name),
                             "window remained open after grace",
                         );
+                        self.ignored_close_hwnds.insert(hwnd);
                         if self.config.enforcement.toast {
                             self.tray.notify(
                                 format!("{} still open", app_name),
