@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AppWindow, Lock, RefreshCw, Search, X } from "lucide-react";
 import { getAppIcons, listInstalledApps, listOpenWindows } from "../api";
 import type { InstalledApp, OpenWindow, SlotLockConfig } from "../types";
+import { ClearableInput } from "./ClearableInput";
 
 interface Props {
   config: SlotLockConfig;
@@ -511,15 +512,16 @@ export function SessionPickerModal({
             </div>
 
             <div className="flex items-center gap-2">
-              <div className="relative">
-                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
-                <input
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Filter apps..."
-                  className="w-44 rounded-lg border border-zinc-800 bg-zinc-950 py-1 pl-8 pr-2.5 text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
-                />
-              </div>
+              <ClearableInput
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                onClear={() => setSearch("")}
+                placeholder="Filter apps..."
+                leftIcon={
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+                }
+                className="w-48 rounded-lg border border-zinc-800 bg-zinc-950 py-1 pl-8 pr-2.5 text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
+              />
               <button
                 onClick={() => loadApps(false)}
                 disabled={installedScanning}

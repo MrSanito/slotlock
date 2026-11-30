@@ -82,6 +82,36 @@ pub struct DaemonRuntime {
     last_completed_summary: Option<CompletedFlowSummary>,
 }
 
+fn expand_allow_with_aliases(exes: Vec<String>) -> Vec<String> {
+    const ALIAS_GROUPS: &[&[&str]] = &[
+        &["wt.exe", "windowsterminal.exe"],
+        &["whatsapp.exe", "whatsapp.root.exe"],
+        &["antigravity.exe", "antigravity ide.exe"],
+    ];
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::with_capacity(exes.len());
+    for exe in exes {
+        let trimmed = exe.trim();
+        let norm = normalize_exe_name(trimmed);
+        if norm.is_empty() {
+            continue;
+        }
+        if seen.insert(norm.clone()) {
+            out.push(trimmed.to_string());
+        }
+        for group in ALIAS_GROUPS {
+            if group.iter().any(|&a| a == norm) {
+                for &alias in *group {
+                    if seen.insert(alias.to_string()) {
+                        out.push(alias.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 impl DaemonRuntime {
     pub fn new(
         data_dir: PathBuf,
@@ -92,6 +122,7 @@ impl DaemonRuntime {
         let config_mtime = fs::metadata(config_path(&data_dir))
             .ok()
             .and_then(|m| m.modified().ok());
+        let (restored_allow, restored_strict) = session.allowed_overrides();
         Self {
             data_dir,
             config,
@@ -106,11 +137,30 @@ impl DaemonRuntime {
             in_flight_close: HashSet::new(),
             pending_splash: HashSet::new(),
             waited_brave_hwnds: HashSet::new(),
-            session_temp_free_apps: Vec::new(),
-            session_strict_allowed_only: false,
+            session_temp_free_apps: expand_allow_with_aliases(restored_allow),
+            session_strict_allowed_only: restored_strict,
             session_used_apps: BTreeMap::new(),
             session_blocks_count: 0,
             last_completed_summary: None,
+        }
+    }
+
+    fn sync_session_overrides(&mut self) {
+        match &mut self.session {
+            SessionState::FlowRunning {
+                allow_apps_once,
+                strict_allowed_only,
+                ..
+            }
+            | SessionState::FlowPaused {
+                allow_apps_once,
+                strict_allowed_only,
+                ..
+            } => {
+                *allow_apps_once = self.session_temp_free_apps.clone();
+                *strict_allowed_only = self.session_strict_allowed_only;
+            }
+            _ => {}
         }
     }
 
@@ -620,7 +670,7 @@ impl DaemonRuntime {
                     .and_then(|m| m.modified().ok());
             }
         }
-        self.session_temp_free_apps = allow_apps_once;
+        self.session_temp_free_apps = expand_allow_with_aliases(allow_apps_once);
         self.session_strict_allowed_only = strict_allowed_only;
         self.session_used_apps.clear();
         self.session_blocks_count = 0;
@@ -643,6 +693,8 @@ impl DaemonRuntime {
             planned_secs,
             accumulated_secs: 0,
             flow_cycle_count: cycle,
+            allow_apps_once: self.session_temp_free_apps.clone(),
+            strict_allowed_only,
         };
         self.sticky.clear();
         save_session(&self.data_dir, &self.session, now);
@@ -690,6 +742,8 @@ impl DaemonRuntime {
             planned_secs,
             accumulated_secs,
             flow_cycle_count,
+            allow_apps_once,
+            strict_allowed_only,
         } = self.session.clone()
         else {
             return;
@@ -709,6 +763,8 @@ impl DaemonRuntime {
             planned_secs,
             accumulated_secs: total_elapsed,
             flow_cycle_count,
+            allow_apps_once,
+            strict_allowed_only,
         };
         // Lift enforcement while paused
         self.scheduled.clear();
@@ -740,6 +796,8 @@ impl DaemonRuntime {
             planned_secs,
             accumulated_secs,
             flow_cycle_count,
+            allow_apps_once,
+            strict_allowed_only,
         } = self.session.clone()
         else {
             return;
@@ -759,6 +817,8 @@ impl DaemonRuntime {
             planned_secs,
             accumulated_secs,
             flow_cycle_count,
+            allow_apps_once,
+            strict_allowed_only,
         };
         save_session(&self.data_dir, &self.session, now);
         log::info("flow_resumed", None, &format!("remaining={}s", remaining_secs));
@@ -773,12 +833,16 @@ impl DaemonRuntime {
                 profile_id,
                 planned_secs,
                 flow_cycle_count,
+                allow_apps_once,
+                strict_allowed_only,
                 ..
             }
             | SessionState::FlowPaused {
                 profile_id,
                 planned_secs,
                 flow_cycle_count,
+                allow_apps_once,
+                strict_allowed_only,
                 ..
             } => {
                 let ends_at = if planned_secs > 0 { now + planned_secs } else { 0 };
@@ -792,6 +856,8 @@ impl DaemonRuntime {
                     planned_secs,
                     accumulated_secs: 0,
                     flow_cycle_count,
+                    allow_apps_once,
+                    strict_allowed_only,
                 };
                 save_session(&self.data_dir, &self.session, now);
                 stats::save_active_checkpoint(
@@ -1052,11 +1118,24 @@ impl DaemonRuntime {
             .and_then(|m| m.modified().ok());
 
         let now = unix_seconds_now();
+        self.session_strict_allowed_only = false;
         match &mut self.session {
             SessionState::Idle { .. } => {}
-            SessionState::FlowRunning { profile_id: p, .. }
-            | SessionState::FlowPaused { profile_id: p, .. }
-            | SessionState::BreakRunning { profile_id: p, .. } => {
+            SessionState::FlowRunning {
+                profile_id: p,
+                strict_allowed_only,
+                ..
+            }
+            | SessionState::FlowPaused {
+                profile_id: p,
+                strict_allowed_only,
+                ..
+            } => {
+                *p = profile_id.to_string();
+                *strict_allowed_only = false;
+                save_session(&self.data_dir, &self.session, now);
+            }
+            SessionState::BreakRunning { profile_id: p, .. } => {
                 *p = profile_id.to_string();
                 save_session(&self.data_dir, &self.session, now);
             }
@@ -1116,6 +1195,68 @@ impl DaemonRuntime {
     fn commit_config(&mut self, next: Config) -> Result<(), String> {
         let hotkeys_changed = self.config.hotkeys != next.hotkeys;
         save_atomic(&self.data_dir, &next)?;
+
+        // If the user explicitly allows an app while a strict-picker session is running,
+        // fold newly added free/always/slot apps into the live session allowlist cleanly.
+        if self.session_strict_allowed_only
+            && matches!(
+                self.session,
+                SessionState::FlowRunning { .. } | SessionState::FlowPaused { .. }
+            )
+        {
+            let prev_free: HashSet<String> = self
+                .config
+                .free_apps
+                .iter()
+                .map(|a| normalize_exe_name(a))
+                .collect();
+            let prev_always: HashSet<String> = self
+                .config
+                .always_allowed
+                .iter()
+                .map(|a| normalize_exe_name(a))
+                .collect();
+            let prev_slot_apps: HashSet<String> = self
+                .config
+                .active_profile()
+                .map(|p| {
+                    p.slots
+                        .iter()
+                        .flat_map(|s| s.apps.iter())
+                        .map(|a| normalize_exe_name(a))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut added = Vec::new();
+            for app in &next.free_apps {
+                if !prev_free.contains(&normalize_exe_name(app)) {
+                    added.push(app.clone());
+                }
+            }
+            for app in &next.always_allowed {
+                if !prev_always.contains(&normalize_exe_name(app)) {
+                    added.push(app.clone());
+                }
+            }
+            if let Some(profile) = next.active_profile() {
+                for slot in &profile.slots {
+                    for app in &slot.apps {
+                        if !prev_slot_apps.contains(&normalize_exe_name(app)) {
+                            added.push(app.clone());
+                        }
+                    }
+                }
+            }
+            if !added.is_empty() {
+                let mut combined = self.session_temp_free_apps.clone();
+                combined.extend(added);
+                self.session_temp_free_apps = expand_allow_with_aliases(combined);
+                self.sync_session_overrides();
+                save_session(&self.data_dir, &self.session, unix_seconds_now());
+            }
+        }
+
         self.config = next;
         self.config_mtime = fs::metadata(config_path(&self.data_dir))
             .ok()
@@ -1679,4 +1820,34 @@ pub fn forward_tray_actions(tray_rx: Receiver<TrayAction>, worker_tx: Sender<Wor
             }
         })
         .expect("failed to spawn tray forwarder");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alias_expansion_adds_launcher_siblings_and_deduplicates() {
+        let expanded = expand_allow_with_aliases(vec![
+            "wt.exe".to_string(),
+            "MPC-HC64.exe".to_string(),
+            "mpc-hc64.exe".to_string(),
+            "WhatsApp.Root.exe".to_string(),
+        ]);
+        assert!(expanded.iter().any(|a| a.eq_ignore_ascii_case("wt.exe")));
+        assert!(expanded
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("windowsterminal.exe")));
+        assert!(expanded.iter().any(|a| a.eq_ignore_ascii_case("whatsapp.exe")));
+        assert!(expanded
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("whatsapp.root.exe")));
+        assert_eq!(
+            expanded
+                .iter()
+                .filter(|a| a.eq_ignore_ascii_case("mpc-hc64.exe"))
+                .count(),
+            1
+        );
+    }
 }

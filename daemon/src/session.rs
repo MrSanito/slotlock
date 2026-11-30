@@ -23,6 +23,10 @@ pub enum SessionState {
         accumulated_secs: u64,
         #[serde(default)]
         flow_cycle_count: u32,
+        #[serde(default)]
+        allow_apps_once: Vec<String>,
+        #[serde(default)]
+        strict_allowed_only: bool,
     },
     FlowPaused {
         flow_id: String,
@@ -33,6 +37,10 @@ pub enum SessionState {
         accumulated_secs: u64,
         #[serde(default)]
         flow_cycle_count: u32,
+        #[serde(default)]
+        allow_apps_once: Vec<String>,
+        #[serde(default)]
+        strict_allowed_only: bool,
     },
     BreakRunning {
         break_id: String,
@@ -120,6 +128,22 @@ impl SessionState {
             | SessionState::BreakRunning { planned_secs, .. } => *planned_secs,
         }
     }
+
+    pub fn allowed_overrides(&self) -> (Vec<String>, bool) {
+        match self {
+            SessionState::FlowRunning {
+                allow_apps_once,
+                strict_allowed_only,
+                ..
+            }
+            | SessionState::FlowPaused {
+                allow_apps_once,
+                strict_allowed_only,
+                ..
+            } => (allow_apps_once.clone(), *strict_allowed_only),
+            _ => (Vec::new(), false),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +184,8 @@ pub fn load_resumable_session(dir: &Path, now_unix: u64) -> SessionState {
             planned_secs,
             accumulated_secs,
             flow_cycle_count,
+            allow_apps_once,
+            strict_allowed_only,
         } => {
             if ends_at > 0 && now_unix >= ends_at {
                 SessionState::Idle { flow_cycle_count }
@@ -173,6 +199,8 @@ pub fn load_resumable_session(dir: &Path, now_unix: u64) -> SessionState {
                     planned_secs,
                     accumulated_secs,
                     flow_cycle_count,
+                    allow_apps_once,
+                    strict_allowed_only,
                 }
             }
         }
@@ -184,6 +212,8 @@ pub fn load_resumable_session(dir: &Path, now_unix: u64) -> SessionState {
             planned_secs,
             accumulated_secs,
             flow_cycle_count,
+            allow_apps_once,
+            strict_allowed_only,
         } => SessionState::FlowPaused {
             flow_id,
             profile_id,
@@ -192,6 +222,8 @@ pub fn load_resumable_session(dir: &Path, now_unix: u64) -> SessionState {
             planned_secs,
             accumulated_secs,
             flow_cycle_count,
+            allow_apps_once,
+            strict_allowed_only,
         },
         SessionState::BreakRunning {
             break_id,
@@ -260,6 +292,8 @@ mod tests {
             planned_secs: 1500,
             accumulated_secs: 0,
             flow_cycle_count: 1,
+            allow_apps_once: vec!["mpc-hc64.exe".to_string()],
+            strict_allowed_only: true,
         };
         save_session(&dir, &active, now);
         assert_eq!(load_resumable_session(&dir, now + 60), active);

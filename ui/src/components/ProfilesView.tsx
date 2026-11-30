@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Plus, Trash2, Save } from "lucide-react";
 import type { Profile, Slot, SlotLockConfig } from "../types";
+import { ClearableInput } from "./ClearableInput";
 
 interface Props {
   config: SlotLockConfig;
@@ -111,20 +112,25 @@ export function ProfilesView({ config, onSaveConfig, onJumpToAppsPicker }: Props
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 flex-1 max-w-lg">
               <label className="space-y-1 text-xs text-zinc-400">
                 <span>Profile Name</span>
-                <input
+                <ClearableInput
                   value={selectedProfile.name}
                   onChange={(e) => updateProfile((p) => ({ ...p, name: e.target.value }))}
+                  onClear={() => updateProfile((p) => ({ ...p, name: "" }))}
                   className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-emerald-500 focus:outline-none"
                 />
               </label>
               <label className="space-y-1 text-xs text-zinc-400">
                 <span>Profile ID</span>
-                <input
+                <ClearableInput
                   value={selectedProfile.id}
                   onChange={(e) => {
                     const nextId = e.target.value;
                     updateProfile((p) => ({ ...p, id: nextId }));
                     setSelectedId(nextId);
+                  }}
+                  onClear={() => {
+                    updateProfile((p) => ({ ...p, id: "" }));
+                    setSelectedId("");
                   }}
                   className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-sm text-zinc-100 focus:border-emerald-500 focus:outline-none"
                 />
@@ -162,13 +168,21 @@ export function ProfilesView({ config, onSaveConfig, onJumpToAppsPicker }: Props
                 <div className="flex flex-wrap items-end gap-3">
                   <label className="flex-1 min-w-[160px] space-y-1 text-xs text-zinc-400">
                     <span>Slot Name</span>
-                    <input
+                    <ClearableInput
                       value={slot.name}
                       onChange={(e) =>
                         updateProfile((p) => ({
                           ...p,
                           slots: p.slots.map((s, idx) =>
                             idx === sIdx ? { ...s, name: e.target.value } : s
+                          ),
+                        }))
+                      }
+                      onClear={() =>
+                        updateProfile((p) => ({
+                          ...p,
+                          slots: p.slots.map((s, idx) =>
+                            idx === sIdx ? { ...s, name: "" } : s
                           ),
                         }))
                       }
@@ -197,7 +211,7 @@ export function ProfilesView({ config, onSaveConfig, onJumpToAppsPicker }: Props
                   </label>
                   <label className="w-28 space-y-1 text-xs text-zinc-400">
                     <span>Max Tabs (Brave)</span>
-                    <input
+                    <ClearableInput
                       type="number"
                       min={1}
                       max={50}
@@ -213,6 +227,14 @@ export function ProfilesView({ config, onSaveConfig, onJumpToAppsPicker }: Props
                                   max_tabs: e.target.value ? Math.max(1, Number(e.target.value)) : null,
                                 }
                               : s
+                          ),
+                        }))
+                      }
+                      onClear={() =>
+                        updateProfile((p) => ({
+                          ...p,
+                          slots: p.slots.map((s, idx) =>
+                            idx === sIdx ? { ...s, max_tabs: null } : s
                           ),
                         }))
                       }
@@ -260,12 +282,13 @@ export function ProfilesView({ config, onSaveConfig, onJumpToAppsPicker }: Props
                 </div>
 
                 <div className="flex flex-wrap gap-2">
-                  <input
+                  <ClearableInput
                     placeholder="Add exe (e.g. Code.exe)"
                     value={newAppInputs[sIdx] ?? ""}
                     onChange={(e) =>
                       setNewAppInputs((prev) => ({ ...prev, [sIdx]: e.target.value }))
                     }
+                    onClear={() => setNewAppInputs((prev) => ({ ...prev, [sIdx]: "" }))}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") {
                         const val = (newAppInputs[sIdx] ?? "").trim();
@@ -280,7 +303,8 @@ export function ProfilesView({ config, onSaveConfig, onJumpToAppsPicker }: Props
                         }
                       }
                     }}
-                    className="flex-1 min-w-[180px] rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-mono text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
+                    containerClassName="relative flex-1 min-w-[180px]"
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-mono text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
                   />
                   <button
                     onClick={() => {

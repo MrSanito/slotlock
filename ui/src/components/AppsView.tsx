@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { RefreshCw, Plus, ShieldCheck, Sparkles, AppWindow } from "lucide-react";
 import { listRunningApps } from "../api";
 import type { RunningApp, SlotLockConfig } from "../types";
+import { ClearableInput } from "./ClearableInput";
 
 interface Props {
   config: SlotLockConfig;
@@ -211,11 +212,13 @@ export function AppsView({ config, daemonConnected, targetSlot, onSaveConfig }: 
             ))}
           </div>
           <div className="flex gap-2">
-            <input
+            <ClearableInput
               value={freeInput}
               onChange={(e) => setFreeInput(e.target.value)}
+              onClear={() => setFreeInput("")}
               placeholder="e.g. Spotify.exe"
-              className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
+              containerClassName="relative flex-1"
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
             />
             <button
               onClick={async () => {
@@ -268,11 +271,13 @@ export function AppsView({ config, daemonConnected, targetSlot, onSaveConfig }: 
             })}
           </div>
           <div className="flex gap-2">
-            <input
+            <ClearableInput
               value={alwaysInput}
               onChange={(e) => setAlwaysInput(e.target.value)}
+              onClear={() => setAlwaysInput("")}
               placeholder="e.g. Raycast.exe"
-              className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
+              containerClassName="relative flex-1"
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
             />
             <button
               onClick={async () => {
