@@ -122,6 +122,8 @@ pub struct DaemonStatePayload {
     pub autostart: bool,
     pub active_slots: Vec<ActiveSlotStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_schedule_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_completed_summary: Option<CompletedFlowSummary>,
 }
 

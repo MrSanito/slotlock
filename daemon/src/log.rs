@@ -148,6 +148,49 @@ pub fn local_hour(epoch_secs: u64) -> u32 {
     decompose_local(epoch_secs).3
 }
 
+pub fn local_minute_of_day(epoch_secs: u64) -> u32 {
+    let (_, _, _, h, min, _) = decompose_local(epoch_secs);
+    h * 60 + min
+}
+
+pub fn local_weekday_mon0(epoch_secs: u64) -> u8 {
+    let (y, m, d, _, _, _) = decompose_local(epoch_secs);
+    weekday_mon0(y, m, d) as u8
+}
+
+pub fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let mut y = y as i64;
+    let m = m as i64;
+    let d = d as i64;
+    y -= if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+pub fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year as i32, m as u32, d as u32)
+}
+
+/// Returns Monday=0 .. Sunday=6.
+pub fn weekday_mon0(y: i32, m: u32, d: u32) -> u32 {
+    // 1970-01-01 was Thursday (index 3 in Mon=0..Sun=6)
+    let days = days_from_civil(y, m, d);
+    ((days + 3).rem_euclid(7)) as u32
+}
+
 /// Converts Unix epoch seconds to UTC `(year, month, day, hour, minute, second)`.
 pub fn decompose_utc(epoch_secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     let days = (epoch_secs / 86_400) as i64;

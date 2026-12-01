@@ -1,11 +1,14 @@
 use crate::config::{
-    config_path, load_existing, normalize_exe_name, save_atomic, Config,
+    config_path, load_existing, normalize_exe_name, parse_hhmm, save_atomic, Config,
 };
 use crate::engine::{
     decide_with_mode, is_protected_system_or_devtool, plan_sweep_with_mode, AppRef, Decision,
     LiveState, Reason, SlotStickyTracker,
 };
-use crate::log::{self, format_local_date, local_hour, unix_seconds_now};
+use crate::log::{
+    self, decompose_local, format_local_date, local_hour, local_minute_of_day,
+    local_weekday_mon0, unix_seconds_now,
+};
 use crate::pipe::{
     ActiveSlotStatus, CompletedFlowApp, CompletedFlowSummary, DaemonStatePayload, PipeCommand,
     PipeRequest, PipeResponse,
@@ -55,6 +58,7 @@ enum TaskKind {
         app_name: String,
         reason: Reason,
     },
+    EvaluateSchedules,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +87,8 @@ pub struct DaemonRuntime {
     session_used_apps: BTreeMap<String, CompletedFlowApp>,
     session_blocks_count: u64,
     last_completed_summary: Option<CompletedFlowSummary>,
+    active_schedule_id: Option<String>,
+    dismissed_schedule_key: Option<String>,
 }
 
 fn expand_allow_with_aliases(exes: Vec<String>) -> Vec<String> {
@@ -146,6 +152,8 @@ impl DaemonRuntime {
             session_used_apps: BTreeMap::new(),
             session_blocks_count: 0,
             last_completed_summary: None,
+            active_schedule_id: None,
+            dismissed_schedule_key: None,
         }
     }
 
@@ -231,6 +239,7 @@ impl DaemonRuntime {
             log::info("session_resumed", None, &format!("profile={}", self.config.session.active_profile));
             self.run_sweep(false);
         }
+        self.evaluate_and_arm_schedules();
 
         loop {
             let next_event = if let Some(earliest) = self.earliest_due() {
@@ -407,8 +416,13 @@ impl DaemonRuntime {
                     )),
                     _ => None,
                 };
-                let summary =
-                    stats::query_period(&self.data_dir, &granularity, offset, live_flow);
+                let summary = stats::query_period_with_goal(
+                    &self.data_dir,
+                    &granularity,
+                    offset,
+                    live_flow,
+                    self.config.session.daily_goal_minutes as u64,
+                );
                 PipeResponse::PeriodStats { summary }
             }
             PipeRequest::ExportBackup => match stats::export_history_files(&self.data_dir) {
@@ -558,6 +572,21 @@ impl DaemonRuntime {
 
         let mode = self.session.phase_name().to_string();
 
+        let active_schedule_name = self.active_schedule_id.as_ref().and_then(|sid| {
+            self.config
+                .session
+                .schedules
+                .iter()
+                .find(|s| &s.id == sid)
+                .map(|s| {
+                    if s.name.trim().is_empty() {
+                        format!("{}–{}", s.start_time, s.end_time)
+                    } else {
+                        s.name.clone()
+                    }
+                })
+        });
+
         DaemonStatePayload {
             session_active: self.session.is_enforcing(),
             mode: mode.clone(),
@@ -586,6 +615,7 @@ impl DaemonRuntime {
             dry_run: self.config.enforcement.dry_run,
             autostart: win::is_autostart_enabled(),
             active_slots,
+            active_schedule_name,
             last_completed_summary: self.last_completed_summary.clone(),
         }
     }
@@ -771,7 +801,7 @@ impl DaemonRuntime {
             strict_allowed_only,
         };
         // Lift enforcement while paused
-        self.scheduled.clear();
+        self.clear_enforcement_tasks();
         self.in_flight_close.clear();
         self.ignored_close_hwnds.clear();
         save_session(&self.data_dir, &self.session, now);
@@ -894,7 +924,7 @@ impl DaemonRuntime {
             return;
         }
         let planned_secs = (mins as u64) * 60;
-        self.scheduled.clear();
+        self.clear_enforcement_tasks();
         self.in_flight_close.clear();
         self.ignored_close_hwnds.clear();
         self.pending_splash.clear();
@@ -1074,6 +1104,11 @@ impl DaemonRuntime {
     fn kill_session_and_lift_restrictions(&mut self) {
         let now = unix_seconds_now();
         let was_idle = matches!(self.session, SessionState::Idle { .. });
+        if let Some(sched_id) = self.active_schedule_id.take() {
+            if !was_idle {
+                self.dismissed_schedule_key = Some(format!("{}@{}", sched_id, format_local_date(now)));
+            }
+        }
         let (cycle, pid) = self.finalize_active_flow_to_ledger(now, false);
 
         self.session = SessionState::Idle {
@@ -1081,7 +1116,7 @@ impl DaemonRuntime {
         };
         self.pending_config = None;
         self.sticky.clear();
-        self.scheduled.clear();
+        self.clear_enforcement_tasks();
         self.in_flight_close.clear();
         self.ignored_close_hwnds.clear();
         self.pending_splash.clear();
@@ -1273,6 +1308,7 @@ impl DaemonRuntime {
         if hotkeys_changed {
             self.tray.reload_hotkeys();
         }
+        self.evaluate_and_arm_schedules();
         self.refresh_tray();
         if self.session.is_enforcing() {
             self.run_sweep(true);
@@ -1339,7 +1375,11 @@ impl DaemonRuntime {
                     let (next_cycle, pid) = self.finalize_active_flow_to_ledger(now, true);
                     log::info("flow_completed", None, &format!("profile={} cycle={}", pid, next_cycle));
                     // Lift all restrictions and enter break (or idle if break_minutes == 0)
-                    self.scheduled.clear();
+                    if let Some(sched_id) = self.active_schedule_id.take() {
+                        self.dismissed_schedule_key =
+                            Some(format!("{}@{}", sched_id, format_local_date(now)));
+                    }
+                    self.clear_enforcement_tasks();
                     self.in_flight_close.clear();
                     self.ignored_close_hwnds.clear();
                     self.pending_splash.clear();
@@ -1382,6 +1422,7 @@ impl DaemonRuntime {
                     }
                     save_session(&self.data_dir, &self.session, now);
                     self.refresh_tray();
+                    self.evaluate_and_arm_schedules();
                     return;
                 }
 
@@ -1424,6 +1465,7 @@ impl DaemonRuntime {
                         );
                     }
                     self.refresh_tray();
+                    self.evaluate_and_arm_schedules();
                     return;
                 }
                 changed = true;
@@ -1786,7 +1828,60 @@ impl DaemonRuntime {
                         self.in_flight_close.remove(&hwnd);
                     }
                 }
+                TaskKind::EvaluateSchedules => {
+                    self.evaluate_and_arm_schedules();
+                }
             }
+        }
+    }
+
+    fn clear_enforcement_tasks(&mut self) {
+        self.scheduled
+            .retain(|t| matches!(t.kind, TaskKind::EvaluateSchedules));
+    }
+
+    fn evaluate_and_arm_schedules(&mut self) {
+        self.scheduled
+            .retain(|t| !matches!(t.kind, TaskKind::EvaluateSchedules));
+
+        let now = unix_seconds_now();
+        let wd = local_weekday_mon0(now);
+        let min_of_day = local_minute_of_day(now);
+        let (_, _, _, _, _, sec_of_min) = decompose_local(now);
+
+        if matches!(self.session, SessionState::Idle { .. }) {
+            if let Some(rule) = self.config.matching_schedule_at(wd, min_of_day).cloned() {
+                let today_key = format!("{}@{}", rule.id, format_local_date(now));
+                if self.dismissed_schedule_key.as_deref() != Some(today_key.as_str()) {
+                    if let Some(end_min) = parse_hhmm(&rule.end_time) {
+                        let remaining_mins = end_min.saturating_sub(min_of_day).max(1);
+                        self.active_schedule_id = Some(rule.id.clone());
+                        log::info(
+                            "schedule_triggered",
+                            None,
+                            &format!(
+                                "schedule={} profile={} remaining_mins={}",
+                                rule.id, rule.profile_id, remaining_mins
+                            ),
+                        );
+                        self.start_session_with_preferences(
+                            Some(rule.profile_id.clone()),
+                            Vec::new(),
+                            Vec::new(),
+                            Some(remaining_mins),
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+
+        if let Some(delay_secs) = self
+            .config
+            .next_schedule_start_delay_secs(wd, min_of_day, sec_of_min)
+        {
+            let clamped_ms = delay_secs.clamp(1, 7 * 86_400) * 1000;
+            self.schedule_task(clamped_ms, TaskKind::EvaluateSchedules);
         }
     }
 }

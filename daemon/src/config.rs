@@ -6,7 +6,25 @@ use std::path::{Path, PathBuf};
 
 pub const CONFIG_VERSION: u32 = 1;
 pub const MAX_COOLDOWN_MINUTES: u32 = 60;
+pub const MAX_DAILY_GOAL_MINUTES: u32 = 720;
 pub const DEFAULT_SLOT_RELEASE_GRACE_MS: u64 = 2000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScheduleRule {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Weekdays in Monday=0 .. Sunday=6 order.
+    #[serde(default = "default_weekdays")]
+    pub days: Vec<u8>,
+    /// Local 24-hour start time ("HH:MM").
+    pub start_time: String,
+    /// Local 24-hour end time ("HH:MM").
+    pub end_time: String,
+    pub profile_id: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Config {
@@ -31,6 +49,10 @@ pub struct SessionConfig {
     pub flow_minutes: u32,
     #[serde(default = "default_break_minutes")]
     pub break_minutes: u32,
+    #[serde(default = "default_daily_goal_minutes")]
+    pub daily_goal_minutes: u32,
+    #[serde(default)]
+    pub schedules: Vec<ScheduleRule>,
 }
 
 fn default_true() -> bool {
@@ -43,6 +65,14 @@ fn default_flow_minutes() -> u32 {
 
 fn default_break_minutes() -> u32 {
     5
+}
+
+fn default_daily_goal_minutes() -> u32 {
+    120
+}
+
+fn default_weekdays() -> Vec<u8> {
+    vec![0, 1, 2, 3, 4]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,6 +116,8 @@ impl Default for Config {
                 prompt_picker_on_start: true,
                 flow_minutes: 25,
                 break_minutes: 5,
+                daily_goal_minutes: 120,
+                schedules: Vec::new(),
             },
             always_allowed: vec![
                 "explorer.exe".to_string(),
@@ -180,6 +212,12 @@ impl Config {
                 self.session.cooldown_minutes, MAX_COOLDOWN_MINUTES
             ));
         }
+        if self.session.daily_goal_minutes > MAX_DAILY_GOAL_MINUTES {
+            return Err(format!(
+                "daily_goal_minutes {} exceeds maximum {}",
+                self.session.daily_goal_minutes, MAX_DAILY_GOAL_MINUTES
+            ));
+        }
         if self.enforcement.grace_ms > 60_000 {
             return Err(format!(
                 "grace_ms {} exceeds maximum 60000 ms",
@@ -253,6 +291,52 @@ impl Config {
             ));
         }
 
+        let mut schedule_ids = HashSet::new();
+        for sched in &self.session.schedules {
+            let sid = sched.id.trim().to_ascii_lowercase();
+            if sid.is_empty() {
+                return Err("schedule id cannot be empty".to_string());
+            }
+            if !schedule_ids.insert(sid) {
+                return Err(format!("duplicate schedule id '{}'", sched.id));
+            }
+            if sched.days.is_empty() {
+                return Err(format!("schedule '{}' must select at least one day", sched.id));
+            }
+            for &d in &sched.days {
+                if d > 6 {
+                    return Err(format!(
+                        "schedule '{}' has invalid weekday {} (expected 0=Mon..6=Sun)",
+                        sched.id, d
+                    ));
+                }
+            }
+            let Some(start_m) = parse_hhmm(&sched.start_time) else {
+                return Err(format!(
+                    "schedule '{}' has invalid start_time '{}' (expected HH:MM)",
+                    sched.id, sched.start_time
+                ));
+            };
+            let Some(end_m) = parse_hhmm(&sched.end_time) else {
+                return Err(format!(
+                    "schedule '{}' has invalid end_time '{}' (expected HH:MM)",
+                    sched.id, sched.end_time
+                ));
+            };
+            if start_m >= end_m {
+                return Err(format!(
+                    "schedule '{}' start_time ({}) must be before end_time ({})",
+                    sched.id, sched.start_time, sched.end_time
+                ));
+            }
+            if !self.profiles.iter().any(|p| p.id == sched.profile_id) {
+                return Err(format!(
+                    "schedule '{}' references unknown profile '{}'",
+                    sched.id, sched.profile_id
+                ));
+            }
+        }
+
         Ok(())
     }
 
@@ -262,6 +346,71 @@ impl Config {
             .find(|p| p.id == self.session.active_profile)
             .or_else(|| self.profiles.first())
     }
+
+    /// Returns the first enabled schedule covering `(weekday_mon0, minute_of_day)`.
+    /// `start_time` is inclusive and `end_time` is exclusive.
+    pub fn matching_schedule_at(&self, weekday_mon0: u8, minute_of_day: u32) -> Option<&ScheduleRule> {
+        self.session.schedules.iter().find(|s| {
+            if !s.enabled || !s.days.contains(&weekday_mon0) {
+                return false;
+            }
+            match (parse_hhmm(&s.start_time), parse_hhmm(&s.end_time)) {
+                (Some(start), Some(end)) => minute_of_day >= start && minute_of_day < end,
+                _ => false,
+            }
+        })
+    }
+
+    /// Returns seconds until the next enabled schedule's `start_time` boundary,
+    /// searching up to 7 days ahead from `(weekday_mon0, minute_of_day, second_of_minute)`.
+    pub fn next_schedule_start_delay_secs(
+        &self,
+        weekday_mon0: u8,
+        minute_of_day: u32,
+        second_of_minute: u32,
+    ) -> Option<u64> {
+        let mut best_secs: Option<u64> = None;
+        for sched in &self.session.schedules {
+            if !sched.enabled {
+                continue;
+            }
+            let Some(start_min) = parse_hhmm(&sched.start_time) else {
+                continue;
+            };
+            for day_offset in 0..=7u32 {
+                let wd = ((weekday_mon0 as u32 + day_offset) % 7) as u8;
+                if !sched.days.contains(&wd) {
+                    continue;
+                }
+                if day_offset == 0 && start_min <= minute_of_day {
+                    continue;
+                }
+                let delta_mins = (day_offset * 1440 + start_min) - minute_of_day;
+                let delta_secs = (delta_mins as u64) * 60 - (second_of_minute.min(59) as u64);
+                best_secs = Some(match best_secs {
+                    Some(prev) => prev.min(delta_secs),
+                    None => delta_secs,
+                });
+                break;
+            }
+        }
+        best_secs
+    }
+}
+
+/// Parses `"HH:MM"` (24-hour) into minutes since midnight (`0..1440`).
+pub fn parse_hhmm(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let (hh, mm) = trimmed.split_once(':')?;
+    if hh.len() != 2 || mm.len() != 2 {
+        return None;
+    }
+    let h: u32 = hh.parse().ok()?;
+    let m: u32 = mm.parse().ok()?;
+    if h >= 24 || m >= 60 {
+        return None;
+    }
+    Some(h * 60 + m)
 }
 
 fn validate_exe_list(field: &str, list: &[String]) -> Result<(), String> {
@@ -480,5 +629,65 @@ mod tests {
             .filter_map(Result::ok)
             .any(|e| e.file_name().to_string_lossy().contains(".broken-")));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_and_matches_schedules() {
+        let mut cfg = Config::default();
+        cfg.session.schedules.push(ScheduleRule {
+            id: "morning_deep".to_string(),
+            name: "Morning Deep Work".to_string(),
+            enabled: true,
+            days: vec![0, 1, 2, 3, 4],
+            start_time: "09:30".to_string(),
+            end_time: "12:00".to_string(),
+            profile_id: "coding".to_string(),
+        });
+        cfg.validate().expect("valid schedule should pass");
+
+        assert!(cfg.matching_schedule_at(0, 9 * 60 + 29).is_none());
+        assert_eq!(
+            cfg.matching_schedule_at(0, 9 * 60 + 30).map(|s| s.id.as_str()),
+            Some("morning_deep")
+        );
+        assert!(cfg.matching_schedule_at(0, 12 * 60).is_none());
+        assert!(cfg.matching_schedule_at(5, 10 * 60).is_none());
+
+        // Monday 09:00:15 -> 29m45s until 09:30:00
+        assert_eq!(
+            cfg.next_schedule_start_delay_secs(0, 9 * 60, 15),
+            Some(29 * 60 + 45)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_schedules_and_daily_goal() {
+        let mut cfg = Config::default();
+        cfg.session.daily_goal_minutes = 721;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg2 = Config::default();
+        cfg2.session.schedules.push(ScheduleRule {
+            id: "bad".to_string(),
+            name: "Bad".to_string(),
+            enabled: true,
+            days: vec![0],
+            start_time: "14:00".to_string(),
+            end_time: "13:00".to_string(),
+            profile_id: "focus".to_string(),
+        });
+        assert!(cfg2.validate().is_err());
+
+        let mut cfg3 = Config::default();
+        cfg3.session.schedules.push(ScheduleRule {
+            id: "bad_prof".to_string(),
+            name: "Bad".to_string(),
+            enabled: true,
+            days: vec![7],
+            start_time: "09:00".to_string(),
+            end_time: "10:00".to_string(),
+            profile_id: "focus".to_string(),
+        });
+        assert!(cfg3.validate().is_err());
     }
 }

@@ -1,4 +1,7 @@
-use crate::log::{decompose_local, format_local_date, local_hour, unix_seconds_now};
+use crate::log::{
+    civil_from_days, days_from_civil, decompose_local, format_local_date, local_hour,
+    unix_seconds_now, weekday_mon0,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -91,6 +94,14 @@ pub struct PeriodStatsSummary {
     pub blocks_count: u64,
     pub all_time_focus_minutes: u64,
     pub all_time_flows: u64,
+    #[serde(default)]
+    pub daily_goal_minutes: u64,
+    #[serde(default)]
+    pub today_focus_minutes: u64,
+    #[serde(default)]
+    pub current_streak_days: u32,
+    #[serde(default)]
+    pub longest_streak_days: u32,
     pub buckets: Vec<PeriodBucket>,
     pub top_blocked_apps: Vec<AppBlockCount>,
 }
@@ -345,11 +356,12 @@ pub fn load_ledger(data_dir: &Path) -> Vec<LedgerRecord> {
     records
 }
 
-pub fn query_period(
+pub fn query_period_with_goal(
     data_dir: &Path,
     granularity: &str,
     offset: i32,
     live_flow: Option<(u64, u64, String)>, // (started_at, elapsed_secs, profile_id)
+    daily_goal_minutes: u64,
 ) -> PeriodStatsSummary {
     migrate_legacy_events(data_dir);
     let mut records = load_ledger(data_dir);
@@ -375,14 +387,25 @@ pub fn query_period(
         }
     }
 
-    compute_period_stats(&records, now_unix, granularity, offset)
+    compute_period_stats_with_goal(&records, now_unix, granularity, offset, daily_goal_minutes)
 }
 
+#[allow(dead_code)]
 pub fn compute_period_stats(
     records: &[LedgerRecord],
     now_unix: u64,
     granularity: &str,
     offset: i32,
+) -> PeriodStatsSummary {
+    compute_period_stats_with_goal(records, now_unix, granularity, offset, 0)
+}
+
+pub fn compute_period_stats_with_goal(
+    records: &[LedgerRecord],
+    now_unix: u64,
+    granularity: &str,
+    offset: i32,
+    daily_goal_minutes: u64,
 ) -> PeriodStatsSummary {
     let (now_y, now_m, now_d, now_h, _, _) = decompose_local(now_unix);
 
@@ -585,6 +608,9 @@ pub fn compute_period_stats(
     top_blocked_apps.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.app.cmp(&b.app)));
     top_blocked_apps.truncate(10);
 
+    let (today_focus_minutes, current_streak_days, longest_streak_days) =
+        compute_goal_and_streaks(records, now_y, now_m, now_d, daily_goal_minutes);
+
     PeriodStatsSummary {
         granularity: gran.to_string(),
         offset,
@@ -598,9 +624,78 @@ pub fn compute_period_stats(
         blocks_count,
         all_time_focus_minutes: all_time_focus_secs / 60,
         all_time_flows,
+        daily_goal_minutes,
+        today_focus_minutes,
+        current_streak_days,
+        longest_streak_days,
         buckets,
         top_blocked_apps,
     }
+}
+
+fn parse_ymd_days(ymd: &str) -> Option<i64> {
+    let mut parts = ymd.split('-');
+    let y: i32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || m == 0 || m > 12 || d == 0 || d > 31 {
+        return None;
+    }
+    Some(days_from_civil(y, m, d))
+}
+
+fn compute_goal_and_streaks(
+    records: &[LedgerRecord],
+    now_y: i32,
+    now_m: u32,
+    now_d: u32,
+    daily_goal_minutes: u64,
+) -> (u64, u32, u32) {
+    let mut secs_by_day: BTreeMap<i64, u64> = BTreeMap::new();
+    for r in records {
+        if r.kind != LedgerKind::Flow || r.local_date.is_empty() {
+            continue;
+        }
+        if let Some(day_num) = parse_ymd_days(&r.local_date) {
+            *secs_by_day.entry(day_num).or_default() += r.duration_secs;
+        }
+    }
+
+    let today_num = days_from_civil(now_y, now_m, now_d);
+    let today_focus_minutes = secs_by_day.get(&today_num).copied().unwrap_or(0) / 60;
+    let min_goal = daily_goal_minutes.max(1);
+
+    let qualifying_days: Vec<i64> = secs_by_day
+        .iter()
+        .filter_map(|(&day, &secs)| ((secs / 60) >= min_goal).then_some(day))
+        .collect();
+
+    let mut longest = 0u32;
+    let mut run = 0u32;
+    let mut prev_day: Option<i64> = None;
+    for day in &qualifying_days {
+        if prev_day == Some(*day - 1) {
+            run += 1;
+        } else {
+            run = 1;
+        }
+        longest = longest.max(run);
+        prev_day = Some(*day);
+    }
+
+    let qual_set: HashSet<i64> = qualifying_days.into_iter().collect();
+    let mut cursor = if qual_set.contains(&today_num) {
+        today_num
+    } else {
+        today_num - 1
+    };
+    let mut current = 0u32;
+    while qual_set.contains(&cursor) {
+        current += 1;
+        cursor -= 1;
+    }
+
+    (today_focus_minutes, current, longest)
 }
 
 pub fn export_history_files(data_dir: &Path) -> Result<(String, String), String> {
@@ -662,32 +757,6 @@ fn days_in_month(y: i32, m: u32) -> u32 {
     }
 }
 
-fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
-    let mut y = y as i64;
-    let m = m as i64;
-    let d = d as i64;
-    y -= if m <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-fn civil_from_days(days: i64) -> (i32, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year as i32, m as u32, d as u32)
-}
-
 fn shift_days(y: i32, m: u32, d: u32, delta: i32) -> (i32, u32, u32) {
     let total = days_from_civil(y, m, d) + (delta as i64);
     civil_from_days(total)
@@ -698,13 +767,6 @@ fn shift_months(y: i32, m: u32, delta: i32) -> (i32, u32) {
     let ny = total.div_euclid(12);
     let nm = (total.rem_euclid(12) + 1) as u32;
     (ny, nm)
-}
-
-/// Returns Monday=0 .. Sunday=6.
-fn weekday_mon0(y: i32, m: u32, d: u32) -> u32 {
-    // 1970-01-01 was Thursday (index 3 in Mon=0..Sun=6)
-    let days = days_from_civil(y, m, d);
-    ((days + 3).rem_euclid(7)) as u32
 }
 
 fn month_short(m: u32) -> &'static str {
@@ -817,5 +879,45 @@ mod tests {
         let parsed: LedgerRecord = serde_json::from_str(line).expect("future schema should parse safely");
         assert_eq!(parsed.kind, LedgerKind::Unknown);
         assert_eq!(parsed.id, "future1");
+    }
+
+    #[test]
+    fn computes_daily_goal_and_streaks_across_days() {
+        let day_secs = 86_400u64;
+        let base_ts = 1_795_922_322u64; // 2026-11-29 in +05:30 local
+
+        let make_flow = |id: &str, ts: u64, mins: u64| LedgerRecord {
+            schema_version: 1,
+            id: id.to_string(),
+            kind: LedgerKind::Flow,
+            started_at: ts,
+            ended_at: ts + mins * 60,
+            duration_secs: mins * 60,
+            planned_secs: mins * 60,
+            completed: true,
+            profile_id: "focus".to_string(),
+            local_date: format_local_date(ts),
+            local_hour: local_hour(ts),
+            app: String::new(),
+            reason: String::new(),
+        };
+
+        // Historical 3-day streak (days 0, 1, 2), gap on day 3, 2-day current streak (days 4, 5)
+        // Checking on day 6 before today's session should keep current_streak_days == 2.
+        let records = vec![
+            make_flow("f0", base_ts, 60),
+            make_flow("f1", base_ts + day_secs, 60),
+            make_flow("f2", base_ts + 2 * day_secs, 60),
+            make_flow("f3_short", base_ts + 3 * day_secs, 30), // below 60m goal
+            make_flow("f4", base_ts + 4 * day_secs, 75),
+            make_flow("f5", base_ts + 5 * day_secs, 60),
+            make_flow("f6_partial", base_ts + 6 * day_secs, 25),
+        ];
+
+        let summary = compute_period_stats_with_goal(&records, base_ts + 6 * day_secs + 120, "day", 0, 60);
+        assert_eq!(summary.daily_goal_minutes, 60);
+        assert_eq!(summary.today_focus_minutes, 25);
+        assert_eq!(summary.current_streak_days, 2);
+        assert_eq!(summary.longest_streak_days, 3);
     }
 }
