@@ -33,6 +33,9 @@ async function loadOptions() {
   document.getElementById("enforceOnlyInDaemonSession").checked = Boolean(
     s.enforceOnlyInDaemonSession
   );
+  document.getElementById("protectedPrefixes").value = Array.isArray(s.protectedPrefixes)
+    ? s.protectedPrefixes.join("\n")
+    : "";
 
   if (res.extensionId) {
     document.getElementById("extIdDisplay").textContent = res.extensionId;
@@ -84,6 +87,11 @@ document.getElementById("saveBtn").addEventListener("click", async () => {
     notifications: document.getElementById("notifications").checked,
     followDaemon: document.getElementById("followDaemon").checked,
     enforceOnlyInDaemonSession: document.getElementById("enforceOnlyInDaemonSession").checked,
+    protectedPrefixes: document
+      .getElementById("protectedPrefixes")
+      .value.split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean),
   };
 
   const res = await chrome.runtime.sendMessage({ type: "update_settings", settings: next });

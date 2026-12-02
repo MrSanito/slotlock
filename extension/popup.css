@@ -287,13 +287,27 @@ select {
 }
 
 .field input[type="number"],
-.field select {
+.field select,
+.field textarea,
+.search-input {
   width: 100%;
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 7px 10px;
   color: var(--text);
+}
+
+.search-input {
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+.field textarea {
+  min-height: 82px;
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
 }
 
 .toggle-row {

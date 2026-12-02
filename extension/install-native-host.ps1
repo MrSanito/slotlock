@@ -27,7 +27,8 @@ $json = $manifestObj | ConvertTo-Json -Depth 4
 
 foreach ($regBase in @(
     "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.slotlock.daemon",
-    "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.slotlock.daemon"
+    "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.slotlock.daemon",
+    "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.slotlock.daemon"
 )) {
     New-Item -Path $regBase -Force | Out-Null
     Set-Item -Path $regBase -Value $manifestPath

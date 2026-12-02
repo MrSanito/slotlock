@@ -43,8 +43,18 @@
     <section>
       <div class="section-hdr">
         <h2>Parked Tabs (<span id="parkedCount">0</span>)</h2>
-        <button class="btn btn-ghost" id="clearParkedBtn">Clear</button>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <button class="btn btn-ghost" id="reopenLastBtn" title="Shortcut: Ctrl+Shift+Y">Reopen Last</button>
+          <button class="btn btn-ghost" id="clearParkedBtn">Clear</button>
+        </div>
       </div>
+      <input
+        id="parkedSearch"
+        class="search-input"
+        type="search"
+        placeholder="Filter parked tabs by title or URL..."
+        style="display:none;"
+      />
       <div id="parkedList" class="parked-list"></div>
     </section>
 

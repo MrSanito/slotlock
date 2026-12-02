@@ -19,6 +19,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   cooldownMinutes: 10,
   followDaemon: true,
   enforceOnlyInDaemonSession: false,
+  protectedPrefixes: [],
 });
 
 const DEFAULT_DAEMON_STATE = Object.freeze({
@@ -57,6 +58,15 @@ function sanitizeSettings(raw) {
   s.cooldownMinutes = clamp(s.cooldownMinutes, 0, 60);
   s.followDaemon = Boolean(s.followDaemon);
   s.enforceOnlyInDaemonSession = Boolean(s.enforceOnlyInDaemonSession);
+  s.protectedPrefixes = Array.isArray(s.protectedPrefixes)
+    ? Array.from(
+        new Set(
+          s.protectedPrefixes
+            .map((p) => String(p || "").trim().toLowerCase())
+            .filter(Boolean)
+        )
+      ).slice(0, 50)
+    : [];
   return s;
 }
 
@@ -213,7 +223,22 @@ async function parkTabs(tabsToPark) {
   await chrome.storage.local.set({ parkedTabs: merged });
 }
 
-function pickVictimTab(tabs, overflowMode, justCreatedTabId) {
+function isProtectedTab(tab, protectedPrefixes) {
+  if (!Array.isArray(protectedPrefixes) || protectedPrefixes.length === 0) return false;
+  const raw = getTabUrl(tab).toLowerCase();
+  if (!raw) return false;
+  let hostAndPath = raw;
+  try {
+    const parsed = new URL(raw);
+    hostAndPath = `${parsed.host}${parsed.pathname}`.toLowerCase();
+  } catch (_) {}
+  return protectedPrefixes.some((prefix) => {
+    const clean = prefix.replace(/^https?:\/\//, "");
+    return raw.startsWith(prefix) || hostAndPath === clean || hostAndPath.startsWith(clean);
+  });
+}
+
+function pickVictimTab(tabs, overflowMode, justCreatedTabId, protectedPrefixes) {
   const unpinned = tabs.filter((t) => !t.pinned);
   if (unpinned.length === 0) return null;
 
@@ -233,6 +258,12 @@ function pickVictimTab(tabs, overflowMode, justCreatedTabId) {
   }
   if (candidates.length === 0) {
     candidates = unpinned;
+  }
+
+  // Prefer closing non-protected tabs before falling back to protected URL prefixes.
+  const nonProtected = candidates.filter((t) => !isProtectedTab(t, protectedPrefixes));
+  if (nonProtected.length > 0) {
+    candidates = nonProtected;
   }
 
   candidates.sort((a, b) => {
@@ -260,7 +291,12 @@ async function enforceSingleWindow(win, settings, effectiveMaxTabs, justCreatedT
       : workingTabs.filter((t) => !t.pinned).length;
     if (counted <= effectiveMaxTabs) break;
 
-    const victim = pickVictimTab(workingTabs, settings.overflowMode, justCreatedTabId);
+    const victim = pickVictimTab(
+      workingTabs,
+      settings.overflowMode,
+      justCreatedTabId,
+      settings.protectedPrefixes
+    );
     if (!victim || victim.id == null) break;
 
     workingTabs = workingTabs.filter((t) => t.id !== victim.id);
@@ -538,6 +574,35 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
+async function reopenParkedEntry(targetId) {
+  const { parkedTabs } = await getStorageState();
+  if (parkedTabs.length === 0) return false;
+  const target = targetId ? parkedTabs.find((p) => p.id === targetId) : parkedTabs[0];
+  if (!target) return false;
+
+  await chrome.storage.local.set({
+    parkedTabs: parkedTabs.filter((p) => p.id !== target.id),
+  });
+  reopeningUrl = target.url;
+  try {
+    const created = await chrome.tabs.create({ url: target.url, active: true });
+    if (created && created.id != null) {
+      exemptNewTabIds.add(created.id);
+    }
+  } finally {
+    reopeningUrl = null;
+  }
+  return true;
+}
+
+if (chrome.commands && chrome.commands.onCommand) {
+  chrome.commands.onCommand.addListener((command) => {
+    if (command === "reopen-last-parked") {
+      queueTask(() => reopenParkedEntry(null));
+    }
+  });
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   (async () => {
     if (!msg || typeof msg !== "object") return { ok: false };
@@ -574,23 +639,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }
 
     if (msg.type === "reopen_parked") {
-      const { parkedTabs } = await getStorageState();
-      const target = parkedTabs.find((p) => p.id === msg.id);
-      if (target) {
-        await chrome.storage.local.set({
-          parkedTabs: parkedTabs.filter((p) => p.id !== msg.id),
-        });
-        reopeningUrl = target.url;
-        try {
-          const created = await chrome.tabs.create({ url: target.url, active: true });
-          if (created && created.id != null) {
-            exemptNewTabIds.add(created.id);
-          }
-        } finally {
-          reopeningUrl = null;
-        }
-      }
-      return { ok: true };
+      const reopened = await reopenParkedEntry(msg.id);
+      return { ok: true, reopened };
+    }
+
+    if (msg.type === "reopen_last_parked") {
+      const reopened = await reopenParkedEntry(null);
+      return { ok: true, reopened };
     }
 
     if (msg.type === "remove_parked") {

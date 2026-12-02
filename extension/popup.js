@@ -73,9 +73,22 @@ async function refreshPopup() {
   const countEl = document.getElementById("parkedCount");
   const listEl = document.getElementById("parkedList");
   const clearBtn = document.getElementById("clearParkedBtn");
+  const reopenLastBtn = document.getElementById("reopenLastBtn");
+  const searchInput = document.getElementById("parkedSearch");
   const items = Array.isArray(parkedTabs) ? parkedTabs : [];
   countEl.textContent = String(items.length);
   clearBtn.style.display = items.length > 0 ? "inline-flex" : "none";
+  reopenLastBtn.style.display = items.length > 0 ? "inline-flex" : "none";
+  searchInput.style.display = items.length > 1 ? "block" : "none";
+
+  const query = (searchInput.value || "").trim().toLowerCase();
+  const filtered = query
+    ? items.filter(
+        (it) =>
+          (it.title || "").toLowerCase().includes(query) ||
+          (it.url || "").toLowerCase().includes(query)
+      )
+    : items;
 
   listEl.innerHTML = "";
   if (items.length === 0) {
@@ -86,7 +99,15 @@ async function refreshPopup() {
     return;
   }
 
-  for (const item of items) {
+  if (filtered.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.textContent = "No parked tabs match your filter.";
+    listEl.appendChild(empty);
+    return;
+  }
+
+  for (const item of filtered) {
     const row = document.createElement("div");
     row.className = "parked-item";
 
@@ -158,6 +179,15 @@ document.getElementById("cancelPendingBtn").addEventListener("click", async () =
 document.getElementById("clearParkedBtn").addEventListener("click", async () => {
   await chrome.runtime.sendMessage({ type: "clear_parked" });
   await refreshPopup();
+});
+
+document.getElementById("reopenLastBtn").addEventListener("click", async () => {
+  await chrome.runtime.sendMessage({ type: "reopen_last_parked" });
+  await refreshPopup();
+});
+
+document.getElementById("parkedSearch").addEventListener("input", () => {
+  void refreshPopup();
 });
 
 refreshPopup();

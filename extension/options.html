@@ -52,6 +52,10 @@
           <label for="cooldownMinutes">Friction cooldown when loosening (minutes, 0 = instant)</label>
           <input id="cooldownMinutes" type="number" min="0" max="60" />
         </div>
+        <div class="field" style="grid-column: 1 / -1;">
+          <label for="protectedPrefixes">Protected URL prefixes (one per line — non-protected tabs close first)</label>
+          <textarea id="protectedPrefixes" placeholder="localhost&#10;docs.rs&#10;github.com/my-org"></textarea>
+        </div>
       </div>
 
       <div class="toggle-row" style="margin-top:14px;">
