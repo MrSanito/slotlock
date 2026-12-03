@@ -88,13 +88,21 @@ export function AppsView({ config, daemonConnected, targetSlot, onSaveConfig }: 
     : null;
   const targetSlotObj =
     targetProfile && targetSlot ? targetProfile.slots[targetSlot.slotIndex] : null;
+  const totalMemoryMb = apps.reduce((sum, a) => sum + (a.memory_mb ?? 0), 0);
 
   return (
     <div className="space-y-6">
       <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h3 className="font-medium text-zinc-100">Running Apps</h3>
+            <div className="flex items-center gap-2">
+              <h3 className="font-medium text-zinc-100">Running Apps</h3>
+              {totalMemoryMb > 0 && (
+                <span className="rounded-md border border-zinc-700/80 bg-zinc-800/80 px-2 py-0.5 text-[11px] font-medium text-zinc-300 tabular-nums">
+                  {totalMemoryMb} MB RAM
+                </span>
+              )}
+            </div>
             <p className="text-xs text-zinc-400">
               {targetSlotObj
                 ? `Adding to "${targetSlotObj.name}" in ${targetProfile?.name}`
@@ -144,6 +152,11 @@ export function AppsView({ config, daemonConnected, targetSlot, onSaveConfig }: 
                       <span className="text-xs text-zinc-500">
                         {app.window_count} win
                       </span>
+                      {typeof app.memory_mb === "number" && (
+                        <span className="rounded bg-zinc-800/90 px-1.5 py-0.5 text-[11px] text-zinc-300 tabular-nums">
+                          {app.memory_mb} MB
+                        </span>
+                      )}
                     </div>
                     <p className="truncate text-xs text-zinc-500 max-w-md">
                       {app.sample_title || app.exe_path}

@@ -122,6 +122,11 @@ export function DashboardView({
                   Dry-run
                 </span>
               )}
+              {state?.active_schedule_name && (
+                <span className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
+                  Scheduled: {state.active_schedule_name}
+                </span>
+              )}
             </div>
             <p className="text-xs text-zinc-400">{statusSubtitle}</p>
           </div>

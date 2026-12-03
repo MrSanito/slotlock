@@ -1,7 +1,7 @@
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -28,14 +28,19 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED, STGM_READ,
 };
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
 };
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 use windows::Win32::UI::Shell::{
     IShellLinkW, SHGetFileInfoW, ShellLink, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SLGP_RAWPATH,
@@ -69,6 +74,8 @@ pub struct UiRunningApp {
     pub sample_title: String,
     #[serde(default)]
     pub icon_data_url: Option<String>,
+    #[serde(default)]
+    pub memory_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -478,15 +485,24 @@ fn read_offline_period_stats(dir: &Path, granularity: &str, offset: i32) -> Valu
     let mut period_break_secs = 0u64;
     let mut blocks_count = 0u64;
     let mut app_blocks: HashMap<String, u64> = HashMap::new();
+    let mut secs_by_day: BTreeMap<i64, u64> = BTreeMap::new();
 
     for r in &recs {
         let kind = r.get("kind").and_then(|v| v.as_str()).unwrap_or("");
         let dur = r.get("duration_secs").and_then(|v| v.as_u64()).unwrap_or(0);
+        let ld = r.get("local_date").and_then(|v| v.as_str()).unwrap_or("");
         if kind == "flow" {
             all_time_secs += dur;
             all_time_flows += 1;
+            let mut parts = ld.split('-');
+            if let (Some(ys), Some(ms), Some(ds), None) = (parts.next(), parts.next(), parts.next(), parts.next()) {
+                if let (Ok(y), Ok(m), Ok(d)) = (ys.parse::<i32>(), ms.parse::<u32>(), ds.parse::<u32>()) {
+                    if m >= 1 && m <= 12 && d >= 1 && d <= 31 {
+                        *secs_by_day.entry(days_from_civil(y, m, d)).or_default() += dur;
+                    }
+                }
+            }
         }
-        let ld = r.get("local_date").and_then(|v| v.as_str()).unwrap_or("");
         let lh = r.get("local_hour").and_then(|v| v.as_u64()).unwrap_or(0);
         let lookup = match gran {
             "day" => format!("{}#{:02}", ld, lh),
@@ -531,6 +547,34 @@ fn read_offline_period_stats(dir: &Path, granularity: &str, offset: i32) -> Valu
     top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     top.truncate(10);
 
+    let daily_goal_minutes = read_offline_config(dir)
+        .get("session")
+        .and_then(|s| s.get("daily_goal_minutes"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(120);
+    let today_num = days_from_civil(now_y, now_m, now_d);
+    let today_focus_minutes = secs_by_day.get(&today_num).copied().unwrap_or(0) / 60;
+    let min_goal = daily_goal_minutes.max(1);
+    let qualifying_days: Vec<i64> = secs_by_day
+        .iter()
+        .filter_map(|(&day, &secs)| ((secs / 60) >= min_goal).then_some(day))
+        .collect();
+    let mut longest_streak_days = 0u32;
+    let mut run = 0u32;
+    let mut prev_day: Option<i64> = None;
+    for day in &qualifying_days {
+        run = if prev_day == Some(*day - 1) { run + 1 } else { 1 };
+        longest_streak_days = longest_streak_days.max(run);
+        prev_day = Some(*day);
+    }
+    let qual_set: HashSet<i64> = qualifying_days.into_iter().collect();
+    let mut cursor = if qual_set.contains(&today_num) { today_num } else { today_num - 1 };
+    let mut current_streak_days = 0u32;
+    while qual_set.contains(&cursor) {
+        current_streak_days += 1;
+        cursor -= 1;
+    }
+
     json!({
         "granularity": gran,
         "offset": offset,
@@ -544,6 +588,10 @@ fn read_offline_period_stats(dir: &Path, granularity: &str, offset: i32) -> Valu
         "blocks_count": blocks_count,
         "all_time_focus_minutes": all_time_secs / 60,
         "all_time_flows": all_time_flows,
+        "daily_goal_minutes": daily_goal_minutes,
+        "today_focus_minutes": today_focus_minutes,
+        "current_streak_days": current_streak_days,
+        "longest_streak_days": longest_streak_days,
         "buckets": buckets,
         "top_blocked_apps": top.into_iter().map(|(app, count)| json!({ "app": app, "count": count })).collect::<Vec<_>>()
     })
@@ -804,6 +852,59 @@ fn set_config(config: Value) -> Result<Value, String> {
     }))
 }
 
+fn collect_process_memory_mb() -> HashMap<String, u64> {
+    let mut bytes_by_exe: HashMap<String, u64> = HashMap::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return bytes_by_exe;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..len])
+                    .trim()
+                    .to_ascii_lowercase();
+                if !exe.is_empty() && entry.th32ProcessID > 0 {
+                    if let Ok(proc_h) =
+                        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, entry.th32ProcessID)
+                    {
+                        let mut pmc = PROCESS_MEMORY_COUNTERS {
+                            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                            ..Default::default()
+                        };
+                        if K32GetProcessMemoryInfo(
+                            proc_h,
+                            &mut pmc,
+                            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                        )
+                        .as_bool()
+                        {
+                            *bytes_by_exe.entry(exe).or_default() += pmc.WorkingSetSize as u64;
+                        }
+                        let _ = CloseHandle(proc_h);
+                    }
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    bytes_by_exe
+        .into_iter()
+        .map(|(k, b)| (k, b / (1024 * 1024)))
+        .collect()
+}
+
 #[tauri::command]
 fn list_running_apps() -> Result<Vec<UiRunningApp>, String> {
     let resp = match call_pipe(json!({ "type": "list_running_apps" })) {
@@ -818,10 +919,12 @@ fn list_running_apps() -> Result<Vec<UiRunningApp>, String> {
     };
     let mut apps: Vec<UiRunningApp> =
         serde_json::from_value(apps_val.clone()).map_err(|e| e.to_string())?;
+    let mem_map = collect_process_memory_mb();
     for app in &mut apps {
         if !app.exe_path.is_empty() {
             app.icon_data_url = extract_exe_icon_data_url(&app.exe_path);
         }
+        app.memory_mb = mem_map.get(&app.exe_name.trim().to_ascii_lowercase()).copied();
     }
     Ok(apps)
 }

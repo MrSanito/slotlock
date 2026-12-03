@@ -16,7 +16,9 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Flame,
   Shield,
+  Target,
   TrendingUp,
 } from "lucide-react";
 import { exportHistoryBackup, queryStats } from "../api";
@@ -42,6 +44,10 @@ const EMPTY_STATS: PeriodStatsSummary = {
   blocks_count: 0,
   all_time_focus_minutes: 0,
   all_time_flows: 0,
+  daily_goal_minutes: 120,
+  today_focus_minutes: 0,
+  current_streak_days: 0,
+  longest_streak_days: 0,
   buckets: [],
   top_blocked_apps: [],
 };
@@ -116,6 +122,11 @@ export function StatsView({ initialStats, dataDir, onToast }: Props) {
 
   const dataKey = metric === "minutes" ? "focus_minutes" : "flows";
   const maxBlocked = Math.max(1, ...stats.top_blocked_apps.map((b) => b.count));
+  const dailyGoal = stats.daily_goal_minutes ?? 120;
+  const todayMins = stats.today_focus_minutes ?? 0;
+  const goalPct = dailyGoal > 0 ? Math.min(100, Math.round((todayMins / dailyGoal) * 100)) : 0;
+  const currentStreak = stats.current_streak_days ?? 0;
+  const longestStreak = stats.longest_streak_days ?? 0;
 
   const handleExport = async () => {
     try {
@@ -144,6 +155,45 @@ export function StatsView({ initialStats, dataDir, onToast }: Props) {
           <Download className="h-3.5 w-3.5" />
           Export CSV &amp; Backup
         </button>
+      </div>
+
+      {/* Daily Goal & Streak Strip */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 sm:col-span-2 space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="inline-flex items-center gap-1.5 font-medium text-zinc-300">
+              <Target className="h-3.5 w-3.5 text-emerald-400" />
+              Today&apos;s Focus Goal
+            </span>
+            <span className="font-semibold text-zinc-100 tabular-nums">
+              {todayMins} / {dailyGoal > 0 ? `${dailyGoal} min (${goalPct}%)` : "No goal set"}
+            </span>
+          </div>
+          {dailyGoal > 0 && (
+            <div className="h-2 overflow-hidden rounded-full bg-zinc-800">
+              <div
+                className="h-full rounded-full bg-emerald-500 transition-all"
+                style={{ width: `${goalPct}%` }}
+              />
+            </div>
+          )}
+        </div>
+
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 flex items-center justify-between">
+          <div>
+            <p className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-400">
+              <Flame className="h-3.5 w-3.5 text-amber-400" />
+              Current Streak
+            </p>
+            <p className="mt-1 text-xl font-bold text-zinc-100 tabular-nums">
+              {currentStreak} {currentStreak === 1 ? "day" : "days"}
+            </p>
+          </div>
+          <div className="text-right">
+            <p className="text-[11px] text-zinc-500">Best</p>
+            <p className="text-sm font-semibold text-zinc-300 tabular-nums">{longestStreak}d</p>
+          </div>
+        </div>
       </div>
 
       {/* Main Statistics card with Recharts */}

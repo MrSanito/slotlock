@@ -11,6 +11,16 @@ export interface Profile {
   slots: Slot[];
 }
 
+export interface ScheduleRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  days: number[];
+  start_time: string;
+  end_time: string;
+  profile_id: string;
+}
+
 export interface SessionConfig {
   cooldown_minutes: number;
   active_profile: string;
@@ -18,6 +28,8 @@ export interface SessionConfig {
   prompt_picker_on_start?: boolean;
   flow_minutes?: number;
   break_minutes?: number;
+  daily_goal_minutes?: number;
+  schedules?: ScheduleRule[];
 }
 
 export interface EnforcementConfig {
@@ -91,6 +103,7 @@ export interface DaemonStatePayload {
   dry_run: boolean;
   autostart: boolean;
   active_slots: ActiveSlotStatus[];
+  active_schedule_name?: string | null;
   last_completed_summary?: CompletedFlowSummary | null;
 }
 
@@ -100,6 +113,7 @@ export interface RunningApp {
   window_count: number;
   sample_title: string;
   icon_data_url?: string | null;
+  memory_mb?: number | null;
 }
 
 export interface OpenWindow {
@@ -147,6 +161,10 @@ export interface PeriodStatsSummary {
   blocks_count: number;
   all_time_focus_minutes: number;
   all_time_flows: number;
+  daily_goal_minutes?: number;
+  today_focus_minutes?: number;
+  current_streak_days?: number;
+  longest_streak_days?: number;
   buckets: PeriodBucket[];
   top_blocked_apps: AppBlockCount[];
 }
