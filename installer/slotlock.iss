@@ -34,6 +34,8 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut for SlotLock"; Gro
 Source: "..\daemon\target\release\{#MyAppDaemonExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\ui\src-tauri\target\release\{#MyAppUiExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\docs\process-names.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\extension\*"; DestDir: "{app}\extension"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "native-host\*"
 
 [Icons]
 Name: "{group}\SlotLock"; Filename: "{app}\{#MyAppUiExe}"
@@ -43,6 +45,9 @@ Name: "{autodesktop}\SlotLock"; Filename: "{app}\{#MyAppUiExe}"; Tasks: desktopi
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SlotLock"; ValueData: """{app}\{#MyAppDaemonExe}"" --tray"; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.slotlock.daemon"; ValueType: string; ValueName: ""; ValueData: "{app}\com.slotlock.daemon.json"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Google\Chrome\NativeMessagingHosts\com.slotlock.daemon"; ValueType: string; ValueName: ""; ValueData: "{app}\com.slotlock.daemon.json"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Microsoft\Edge\NativeMessagingHosts\com.slotlock.daemon"; ValueType: string; ValueName: ""; ValueData: "{app}\com.slotlock.daemon.json"; Flags: uninsdeletekey
 
 [Run]
 Filename: "{app}\{#MyAppUiExe}"; Description: "Launch SlotLock"; Flags: nowait postinstall skipifsilent
@@ -50,3 +55,34 @@ Filename: "{app}\{#MyAppUiExe}"; Description: "Launch SlotLock"; Flags: nowait p
 [UninstallRun]
 Filename: "taskkill"; Parameters: "/IM {#MyAppDaemonExe} /F"; Flags: runhidden; RunOnceId: "KillDaemon"
 Filename: "taskkill"; Parameters: "/IM {#MyAppUiExe} /F"; Flags: runhidden; RunOnceId: "KillUi"
+
+[UninstallDelete]
+Type: files; Name: "{app}\com.slotlock.daemon.json"
+
+[Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  DaemonPath: string;
+  EscapedPath: string;
+  ManifestPath: string;
+  ManifestJson: string;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    DaemonPath := ExpandConstant('{app}\{#MyAppDaemonExe}');
+    EscapedPath := DaemonPath;
+    StringChangeEx(EscapedPath, '\', '\\', True);
+    ManifestPath := ExpandConstant('{app}\com.slotlock.daemon.json');
+    ManifestJson :=
+      '{' + #13#10 +
+      '  "name": "com.slotlock.daemon",' + #13#10 +
+      '  "description": "SlotLock desktop focus daemon native messaging bridge",' + #13#10 +
+      '  "path": "' + EscapedPath + '",' + #13#10 +
+      '  "type": "stdio",' + #13#10 +
+      '  "allowed_origins": [' + #13#10 +
+      '    "chrome-extension://cnebfidfcifojoklkcfikhdpdenefchl/"' + #13#10 +
+      '  ]' + #13#10 +
+      '}' + #13#10;
+    SaveStringToFile(ManifestPath, ManifestJson, False);
+  end;
+end;
