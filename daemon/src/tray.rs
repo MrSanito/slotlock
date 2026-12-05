@@ -92,6 +92,7 @@ pub enum TrayAction {
     PauseOrResumeFlow,
     StartBreak,
     ForceEndSession,
+    CancelPendingConfig,
     SwitchProfile(String),
     ToggleDryRun,
     ToggleAutostart,
@@ -385,8 +386,11 @@ fn handle_menu_command(cmd: usize) {
             CMD_QUICK_START => {
                 let _ = state.action_tx.send(TrayAction::QuickStartSession);
             }
-            CMD_END_SESSION | CMD_FORCE_END_SESSION | CMD_CANCEL_COUNTDOWN => {
+            CMD_END_SESSION | CMD_FORCE_END_SESSION => {
                 let _ = state.action_tx.send(TrayAction::ForceEndSession);
+            }
+            CMD_CANCEL_COUNTDOWN => {
+                let _ = state.action_tx.send(TrayAction::CancelPendingConfig);
             }
             CMD_PAUSE_OR_RESUME => {
                 let _ = state.action_tx.send(TrayAction::PauseOrResumeFlow);
@@ -487,6 +491,14 @@ fn show_context_menu(hwnd: HWND) {
 
         let status_label = format_status_line(&snap);
         append_item(menu, 0, &status_label, MF_STRING | MF_GRAYED);
+        if let Some(rem) = snap.pending_config_remaining_secs {
+            let cancel_label = format!(
+                "Cancel pending rule change ({:02}:{:02})",
+                rem / 60,
+                rem % 60
+            );
+            append_item(menu, CMD_CANCEL_COUNTDOWN, &cancel_label, MF_STRING);
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
         match snap.visual_mode {

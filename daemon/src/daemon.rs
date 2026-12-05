@@ -324,6 +324,13 @@ impl DaemonRuntime {
             },
             TrayAction::StartBreak => self.start_break(None),
             TrayAction::ForceEndSession => self.kill_session_and_lift_restrictions(),
+            TrayAction::CancelPendingConfig => {
+                if let Ok(msg) = self.cancel_pending_config() {
+                    if self.config.enforcement.toast {
+                        self.tray.notify("Rule change cancelled", msg, false);
+                    }
+                }
+            }
             TrayAction::SwitchProfile(id) => {
                 let _ = self.switch_profile(&id);
             }

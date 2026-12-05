@@ -9,6 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const LEDGER_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_RETENTION_DAYS: u32 = 90;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -354,6 +355,52 @@ pub fn load_ledger(data_dir: &Path) -> Vec<LedgerRecord> {
         }
     }
     records
+}
+
+/// Removes ledger records older than `retention_days` (measured from `now_unix`)
+/// once at daemon startup, returning the number of pruned records.
+pub fn prune_old_ledger_records(data_dir: &Path, now_unix: u64, retention_days: u32) -> usize {
+    if retention_days == 0 {
+        return 0;
+    }
+    let cutoff = now_unix.saturating_sub((retention_days as u64) * 86_400);
+    let records = load_ledger(data_dir);
+    if records.is_empty() {
+        return 0;
+    }
+    let before = records.len();
+    let kept: Vec<LedgerRecord> = records
+        .into_iter()
+        .filter(|r| {
+            let ts = r.ended_at.max(r.started_at);
+            ts == 0 || ts >= cutoff
+        })
+        .collect();
+    let pruned = before.saturating_sub(kept.len());
+    if pruned == 0 {
+        return 0;
+    }
+
+    let dir = history_dir(data_dir);
+    let _ = fs::create_dir_all(&dir);
+    let path = ledger_path(data_dir);
+    let tmp = dir.join("focus_ledger.jsonl.tmp");
+    if let Ok(mut file) = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp) {
+        for rec in &kept {
+            if let Ok(line) = serde_json::to_string(rec) {
+                let _ = writeln!(file, "{}", line);
+            }
+        }
+        let _ = file.sync_data();
+        drop(file);
+        if path.exists() {
+            let _ = fs::remove_file(&path);
+        }
+        if fs::rename(&tmp, &path).is_ok() {
+            let _ = fs::copy(&path, ledger_backup_path(data_dir));
+        }
+    }
+    pruned
 }
 
 pub fn query_period_with_goal(
@@ -919,5 +966,45 @@ mod tests {
         assert_eq!(summary.today_focus_minutes, 25);
         assert_eq!(summary.current_streak_days, 2);
         assert_eq!(summary.longest_streak_days, 3);
+    }
+
+    #[test]
+    fn prunes_ledger_records_older_than_retention_window() {
+        let now = 1_800_000_000u64;
+        let dir = std::env::temp_dir().join(format!("slotlock_prune_test_{}", now));
+        let _ = fs::remove_dir_all(&dir);
+
+        let old_rec = LedgerRecord {
+            schema_version: 1,
+            id: "old_1".to_string(),
+            kind: LedgerKind::Flow,
+            started_at: now - 100 * 86_400,
+            ended_at: now - 100 * 86_400 + 600,
+            duration_secs: 600,
+            planned_secs: 600,
+            completed: true,
+            profile_id: "focus".to_string(),
+            local_date: "2026-08-01".to_string(),
+            local_hour: 10,
+            app: String::new(),
+            reason: String::new(),
+        };
+        let recent_rec = LedgerRecord {
+            id: "recent_1".to_string(),
+            started_at: now - 5 * 86_400,
+            ended_at: now - 5 * 86_400 + 1200,
+            duration_secs: 1200,
+            ..old_rec.clone()
+        };
+        append_ledger_record(&dir, &old_rec);
+        append_ledger_record(&dir, &recent_rec);
+
+        let pruned = prune_old_ledger_records(&dir, now, DEFAULT_RETENTION_DAYS);
+        assert_eq!(pruned, 1);
+        let remaining = load_ledger(&dir);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "recent_1");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

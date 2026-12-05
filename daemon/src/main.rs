@@ -113,6 +113,10 @@ fn main() {
     log::install_panic_hook(dir.clone());
     stats::migrate_legacy_events(&dir);
     stats::recover_orphaned_checkpoint(&dir);
+    let pruned = stats::prune_old_ledger_records(&dir, unix_seconds_now(), stats::DEFAULT_RETENTION_DAYS);
+    if pruned > 0 {
+        log::info("ledger_pruned", None, &format!("removed={}", pruned));
+    }
 
     let (mut cfg, created) = match load_or_init(&dir) {
         Ok(res) => res,
