@@ -346,7 +346,31 @@ export default function App() {
       </header>
 
       <main className="flex-1 overflow-y-auto px-5 py-6">
-        <div className="mx-auto max-w-3xl">
+        <div className="mx-auto max-w-3xl space-y-4">
+          {snapshot.state?.pending_config_remaining_secs != null && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+              <span>
+                Rule change queued behind friction cooldown — applies in{" "}
+                <strong className="font-semibold tabular-nums">
+                  {String(Math.floor(snapshot.state.pending_config_remaining_secs / 60)).padStart(
+                    2,
+                    "0"
+                  )}
+                  :{String(snapshot.state.pending_config_remaining_secs % 60).padStart(2, "0")}
+                </strong>
+                .
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  void handleAction({ type: "cancel_countdown" }, "Pending rule change cancelled")
+                }
+                className="rounded-lg border border-amber-400/40 bg-amber-500/20 px-3 py-1 font-medium text-amber-100 hover:bg-amber-500/30 cursor-pointer"
+              >
+                Cancel Pending
+              </button>
+            </div>
+          )}
           <Suspense
             fallback={
               <div className="py-12 text-center text-xs text-zinc-500">Loading view...</div>

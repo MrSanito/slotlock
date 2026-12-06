@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Plus, Trash2, Save } from "lucide-react";
 import type { Profile, Slot, SlotLockConfig } from "../types";
 import { ClearableInput } from "./ClearableInput";
@@ -14,6 +14,10 @@ export function ProfilesView({ config, onSaveConfig, onJumpToAppsPicker }: Props
   const [selectedId, setSelectedId] = useState<string>(config.session.active_profile);
   const [newAppInputs, setNewAppInputs] = useState<Record<number, string>>({});
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setDraft(structuredClone(config));
+  }, [config]);
 
   const selectedIndex = Math.max(
     0,
@@ -44,16 +48,20 @@ export function ProfilesView({ config, onSaveConfig, onJumpToAppsPicker }: Props
   const deleteProfile = (id: string) => {
     if (draft.profiles.length <= 1) return;
     const remaining = draft.profiles.filter((p) => p.id !== id);
+    const fallbackId = remaining[0].id;
     setDraft((prev) => ({
       ...prev,
       session: {
         ...prev.session,
         active_profile:
-          prev.session.active_profile === id ? remaining[0].id : prev.session.active_profile,
+          prev.session.active_profile === id ? fallbackId : prev.session.active_profile,
+        schedules: prev.session.schedules?.map((s) =>
+          s.profile_id === id ? { ...s, profile_id: fallbackId } : s
+        ),
       },
       profiles: remaining,
     }));
-    setSelectedId(remaining[0].id);
+    setSelectedId(fallbackId);
   };
 
   const addSlot = () => {
