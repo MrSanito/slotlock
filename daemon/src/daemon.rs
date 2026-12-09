@@ -26,15 +26,15 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, EVENT_OBJECT_NAMECHANGE};
 
-const SPLASH_DELAY_MS: u64 = 500;
-const SPLASH_MAX_RETRIES: u8 = 2;
+const SPLASH_DELAY_MS: u64 = 250;
+const SPLASH_MAX_RETRIES: u8 = 11;
 const BRAVE_EXTENSION_MERGE_WAIT_MS: u64 = 1500;
 const EXTENSION_ACTIVE_TTL: Duration = Duration::from_secs(60);
 
 pub enum WorkerEvent {
-    WinEvent { hwnd: isize },
+    WinEvent { event: u32, hwnd: isize },
     Tray(TrayAction),
     Pipe(PipeCommand),
 }
@@ -286,8 +286,8 @@ impl DaemonRuntime {
 
     fn handle_event(&mut self, ev: WorkerEvent) -> bool {
         match ev {
-            WorkerEvent::WinEvent { hwnd } => {
-                self.handle_win_event(hwnd, None);
+            WorkerEvent::WinEvent { event, hwnd } => {
+                self.handle_win_event(event, hwnd, None);
                 true
             }
             WorkerEvent::Tray(action) => self.handle_tray_action(action),
@@ -1433,9 +1433,9 @@ impl DaemonRuntime {
                     return;
                 }
 
-                // Periodic 30-second checkpoint so power loss/crash never loses focused minutes
+                // Sweep on every 1-second tick as a fallback for slow-initializing apps, plus periodic checkpoints.
                 let elapsed = accumulated_secs.saturating_add(now.saturating_sub(last_resumed_at));
-                if !self.config.enforcement.dry_run && elapsed > 0 && elapsed % 2 == 0 {
+                if !self.config.enforcement.dry_run {
                     self.run_sweep(false);
                 }
                 if elapsed > 0 && elapsed % 15 == 0 {
@@ -1563,8 +1563,16 @@ impl DaemonRuntime {
         );
     }
 
-    fn handle_win_event(&mut self, hwnd_raw: isize, splash_retries_left: Option<u8>) {
+    fn handle_win_event(&mut self, event: u32, hwnd_raw: isize, splash_retries_left: Option<u8>) {
         if !self.session.is_enforcing() {
+            return;
+        }
+        // Only wake on title changes when the window was previously seen cloaked/untitled.
+        if !should_process_win_event(
+            event,
+            self.pending_splash.contains(&hwnd_raw),
+            self.is_hwnd_suppressed(hwnd_raw),
+        ) {
             return;
         }
         let hwnd = win::hwnd_from_isize(hwnd_raw);
@@ -1601,7 +1609,7 @@ impl DaemonRuntime {
                 .any(|a| normalize_exe_name(a) == norm);
             if allowed {
                 self.record_allowed_window_app(&exe_name, Some(&exe_path));
-            } else if !self.in_flight_close.contains(&hwnd_raw) {
+            } else if !self.is_hwnd_suppressed(hwnd_raw) {
                 self.enforce_denial(hwnd_raw, &exe_name, &Reason::NotInProfile);
             }
             return;
@@ -1636,7 +1644,7 @@ impl DaemonRuntime {
                 }
             }
             Decision::Deny(reason) => {
-                if self.in_flight_close.contains(&hwnd_raw) {
+                if self.is_hwnd_suppressed(hwnd_raw) {
                     return;
                 }
                 // Wait 1.5s if Brave extension is connected so it can merge tabs before daemon closes extra window.
@@ -1655,6 +1663,12 @@ impl DaemonRuntime {
                 self.enforce_denial(hwnd_raw, &exe_name, &reason);
             }
         }
+    }
+
+    fn is_hwnd_suppressed(&self, hwnd_raw: isize) -> bool {
+        self.in_flight_close.contains(&hwnd_raw)
+            || self.waited_brave_hwnds.contains(&hwnd_raw)
+            || self.ignored_close_hwnds.contains(&hwnd_raw)
     }
 
     fn enforce_denial(&mut self, hwnd_raw: isize, app_name: &str, reason: &Reason) {
@@ -1767,12 +1781,12 @@ impl DaemonRuntime {
                     if retries_left == 0 {
                         self.pending_splash.remove(&hwnd);
                     }
-                    self.handle_win_event(hwnd, Some(retries_left));
+                    self.handle_win_event(0, hwnd, Some(retries_left));
                 }
                 TaskKind::EnforceBraveAfterMerge { hwnd } => {
                     self.waited_brave_hwnds.remove(&hwnd);
                     if win::is_window_alive(hwnd) {
-                        self.handle_win_event(hwnd, Some(0));
+                        self.handle_win_event(0, hwnd, Some(0));
                     }
                 }
                 TaskKind::StaggeredSweep {
@@ -1893,6 +1907,16 @@ impl DaemonRuntime {
     }
 }
 
+fn should_process_win_event(event: u32, is_pending_splash: bool, is_suppressed: bool) -> bool {
+    if is_suppressed {
+        return false;
+    }
+    if event == EVENT_OBJECT_NAMECHANGE && !is_pending_splash {
+        return false;
+    }
+    true
+}
+
 fn is_always_allowed(config: &Config, app_name: &str) -> bool {
     let norm = normalize_exe_name(app_name);
     config
@@ -1998,5 +2022,22 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn namechange_event_only_wakes_pending_splash_windows() {
+        let namechange = EVENT_OBJECT_NAMECHANGE;
+        assert!(!should_process_win_event(namechange, false, false));
+        assert!(should_process_win_event(namechange, true, false));
+        assert!(!should_process_win_event(namechange, true, true));
+        assert!(should_process_win_event(0, false, false));
+        assert!(!should_process_win_event(0, false, true));
+    }
+
+    #[test]
+    fn splash_retry_budget_covers_startup_window() {
+        assert!(SPLASH_DELAY_MS <= 300);
+        let total_window_ms = SPLASH_DELAY_MS * (u64::from(SPLASH_MAX_RETRIES) + 1);
+        assert!(total_window_ms >= 2500);
     }
 }

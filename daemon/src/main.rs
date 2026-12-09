@@ -22,24 +22,27 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, TranslateMessage, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
-    MSG, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT,
+    DispatchMessageW, GetMessageW, TranslateMessage, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW,
+    EVENT_SYSTEM_FOREGROUND, MSG, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT,
 };
+
+const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
 
 static WIN_EVENT_TX: OnceLock<Sender<WorkerEvent>> = OnceLock::new();
 
 unsafe extern "system" fn on_win_event(
     _hook: HWINEVENTHOOK,
-    _event: u32,
+    event: u32,
     hwnd: HWND,
     id_object: i32,
-    _id_child: i32,
+    id_child: i32,
     _id_event_thread: u32,
     _dwms_event_time: u32,
 ) {
-    if id_object == OBJID_WINDOW.0 {
+    if id_object == OBJID_WINDOW.0 && (event != EVENT_OBJECT_NAMECHANGE || id_child == 0) {
         if let Some(tx) = WIN_EVENT_TX.get() {
             let _ = tx.send(WorkerEvent::WinEvent {
+                event,
                 hwnd: win::hwnd_to_isize(hwnd),
             });
         }
@@ -189,7 +192,6 @@ fn main() {
         .expect("failed to spawn worker thread");
 
     unsafe {
-        const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
         let hook_show = SetWinEventHook(
             EVENT_OBJECT_SHOW,
             EVENT_OBJECT_SHOW,
@@ -217,6 +219,15 @@ fn main() {
             0,
             WINEVENT_OUTOFCONTEXT,
         );
+        let hook_name = SetWinEventHook(
+            EVENT_OBJECT_NAMECHANGE,
+            EVENT_OBJECT_NAMECHANGE,
+            None,
+            Some(on_win_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
@@ -232,6 +243,9 @@ fn main() {
         }
         if !hook_uncloaked.is_invalid() {
             let _ = UnhookWinEvent(hook_uncloaked);
+        }
+        if !hook_name.is_invalid() {
+            let _ = UnhookWinEvent(hook_name);
         }
     }
 
