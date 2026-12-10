@@ -162,7 +162,7 @@ export function FlowTimerWidget() {
   }, []);
 
   const phase = st?.flow_phase ?? "idle";
-  const defaultFlowSecs = ((st?.flow_minutes ?? 30) || 30) * 60;
+  const defaultFlowSecs = (st?.flow_minutes ?? 30) * 60;
 
   let displaySecs = defaultFlowSecs;
   if (phase === "flow_running" || phase === "flow_paused") {

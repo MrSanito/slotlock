@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AppWindow, Lock, RefreshCw, Search, X } from "lucide-react";
 import { getAppIcons, listInstalledApps, listOpenWindows } from "../api";
 import type { InstalledApp, OpenWindow, SlotLockConfig } from "../types";
+import { clampFlowMinutes } from "../utils/format";
 import { ClearableInput } from "./ClearableInput";
 
 interface Props {
@@ -484,18 +485,33 @@ export function SessionPickerModal({
                 <span className="text-zinc-500">Custom</span>
                 <input
                   type="number"
-                  min={1}
+                  min={0}
                   max={240}
-                  value={![30, 60, 90].includes(flowMinutes) ? flowMinutes : customMinsInput}
+                  value={
+                    ![30, 60, 90].includes(flowMinutes)
+                      ? customMinsInput.trim() === ""
+                        ? ""
+                        : flowMinutes
+                      : customMinsInput
+                  }
                   onChange={(e) => {
-                    setCustomMinsInput(e.target.value);
-                    const n = Math.max(1, Math.min(240, Number(e.target.value) || 30));
-                    setFlowMinutes(n);
+                    const raw = e.target.value;
+                    setCustomMinsInput(raw);
+                    const parsed = clampFlowMinutes(raw, flowMinutes);
+                    if (parsed !== null) setFlowMinutes(parsed);
                   }}
                   onFocus={() => {
                     if ([30, 60, 90].includes(flowMinutes)) {
-                      const n = Math.max(1, Math.min(240, Number(customMinsInput) || 45));
+                      const n = clampFlowMinutes(customMinsInput, 45) ?? 45;
+                      setCustomMinsInput(String(n));
                       setFlowMinutes(n);
+                    } else {
+                      setCustomMinsInput(String(flowMinutes));
+                    }
+                  }}
+                  onBlur={() => {
+                    if (customMinsInput.trim() === "") {
+                      setCustomMinsInput(String(flowMinutes));
                     }
                   }}
                   className={`w-12 bg-transparent text-center font-medium focus:outline-none ${

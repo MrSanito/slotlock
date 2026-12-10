@@ -9,7 +9,7 @@ import {
   ShieldOff,
 } from "lucide-react";
 import type { DaemonStatePayload, SlotLockConfig } from "../types";
-import { formatHMS } from "../utils/format";
+import { clampFlowMinutes, formatHMS } from "../utils/format";
 
 interface Props {
   daemonConnected: boolean;
@@ -52,7 +52,7 @@ export function DashboardView({
     ![30, 60, 90].includes(selectedMinutes) ? String(selectedMinutes) : "45"
   );
 
-  const defaultFlowSecs = (selectedMinutes || config.session.flow_minutes || 30) * 60;
+  const defaultFlowSecs = (selectedMinutes ?? config.session.flow_minutes ?? 30) * 60;
   const displaySecs =
     phase === "idle"
       ? defaultFlowSecs
@@ -207,19 +207,34 @@ export function DashboardView({
                 >
                   <input
                     type="number"
-                    min={1}
+                    min={0}
                     max={240}
-                    value={![30, 60, 90].includes(selectedMinutes) ? selectedMinutes : customDraft}
+                    value={
+                      ![30, 60, 90].includes(selectedMinutes)
+                        ? customDraft.trim() === ""
+                          ? ""
+                          : selectedMinutes
+                        : customDraft
+                    }
                     onFocus={() => {
                       if ([30, 60, 90].includes(selectedMinutes)) {
-                        const n = Math.max(1, Math.min(240, Number(customDraft) || 45));
+                        const n = clampFlowMinutes(customDraft, 45) ?? 45;
+                        setCustomDraft(String(n));
                         onChangeMinutes(n);
+                      } else {
+                        setCustomDraft(String(selectedMinutes));
                       }
                     }}
                     onChange={(e) => {
-                      setCustomDraft(e.target.value);
-                      const parsed = Math.max(1, Math.min(240, Number(e.target.value) || 30));
-                      onChangeMinutes(parsed);
+                      const raw = e.target.value;
+                      setCustomDraft(raw);
+                      const parsed = clampFlowMinutes(raw, selectedMinutes);
+                      if (parsed !== null) onChangeMinutes(parsed);
+                    }}
+                    onBlur={() => {
+                      if (customDraft.trim() === "") {
+                        setCustomDraft(String(selectedMinutes));
+                      }
                     }}
                     className="w-10 bg-transparent text-center font-medium text-zinc-100 focus:outline-none"
                   />

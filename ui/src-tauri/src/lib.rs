@@ -230,7 +230,9 @@ fn default_config_json() -> Value {
             "autostart": false,
             "prompt_picker_on_start": true,
             "flow_minutes": 25,
-            "break_minutes": 5
+            "break_minutes": 5,
+            "daily_goal_minutes": 120,
+            "schedules": []
         },
         "always_allowed": ["explorer.exe", "taskmgr.exe", "SystemSettings.exe", "slotlock.exe", "slotlock-ui.exe", "Docker Desktop.exe"],
         "free_apps": ["Spotify.exe", "CalculatorApp.exe"],

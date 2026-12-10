@@ -12,3 +12,10 @@ export function formatDuration(mins: number): string {
   const m = mins % 60;
   return m > 0 ? `${h}h ${m}m` : `${h}h`;
 }
+
+export function clampFlowMinutes(raw: string, fallback = 45): number | null {
+  if (raw.trim() === "") return null;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(0, Math.min(240, Math.round(parsed)));
+}
