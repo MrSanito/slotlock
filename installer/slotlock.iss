@@ -60,6 +60,16 @@ Filename: "taskkill"; Parameters: "/IM {#MyAppUiExe} /F"; Flags: runhidden; RunO
 Type: files; Name: "{app}\com.slotlock.daemon.json"
 
 [Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM {#MyAppUiExe} /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM {#MyAppDaemonExe} /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(250);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   DaemonPath: string;

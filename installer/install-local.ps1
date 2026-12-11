@@ -16,9 +16,13 @@ if (-not (Test-Path $uiExe)) { throw "Missing $uiExe. Run 'cargo build --release
 $installDir = Join-Path $env:LOCALAPPDATA "Programs\SlotLock"
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 
-# Stop running instances if updating in-place
-Get-Process slotlock, slotlock-ui -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 300
+# Stop running instances if updating in-place and wait until file locks release
+$running = Get-Process slotlock, slotlock-ui -ErrorAction SilentlyContinue
+if ($running) {
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    $running | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 200
+}
 
 Copy-Item $daemonExe (Join-Path $installDir "slotlock.exe") -Force
 Copy-Item $uiExe (Join-Path $installDir "slotlock-ui.exe") -Force
