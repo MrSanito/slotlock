@@ -227,14 +227,28 @@ function isProtectedTab(tab, protectedPrefixes) {
   if (!Array.isArray(protectedPrefixes) || protectedPrefixes.length === 0) return false;
   const raw = getTabUrl(tab).toLowerCase();
   if (!raw) return false;
+  let host = "";
+  let hostname = "";
   let hostAndPath = raw;
   try {
     const parsed = new URL(raw);
-    hostAndPath = `${parsed.host}${parsed.pathname}`.toLowerCase();
+    host = parsed.host.toLowerCase();
+    hostname = parsed.hostname.toLowerCase();
+    hostAndPath = `${host}${parsed.pathname}`.toLowerCase();
   } catch (_) {}
   return protectedPrefixes.some((prefix) => {
-    const clean = prefix.replace(/^https?:\/\//, "");
-    return raw.startsWith(prefix) || hostAndPath === clean || hostAndPath.startsWith(clean);
+    if (prefix.includes("://") && !prefix.startsWith("http://") && !prefix.startsWith("https://")) {
+      return raw.startsWith(prefix);
+    }
+    const clean = prefix.replace(/^https?:\/\//, "").replace(/\/+$/, "");
+    if (!clean) return false;
+    if (clean.includes("/")) {
+      return hostAndPath === clean || hostAndPath.startsWith(`${clean}/`);
+    }
+    return (
+      host === clean ||
+      (hostname !== "" && (hostname === clean || hostname.endsWith(`.${clean}`)))
+    );
   });
 }
 

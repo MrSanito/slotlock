@@ -435,6 +435,7 @@ pub fn decide_with_mode(
 pub struct SweepAction {
     pub hwnd: isize,
     pub app_name: String,
+    pub exe_path: Option<String>,
     pub reason: Reason,
 }
 
@@ -527,6 +528,7 @@ pub fn plan_sweep_with_mode(
                 actions.push(SweepAction {
                     hwnd: win.hwnd,
                     app_name: win.app.name.clone(),
+                    exe_path: win.app.path.clone(),
                     reason,
                 });
             }

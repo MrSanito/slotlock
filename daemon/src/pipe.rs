@@ -11,8 +11,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 
 pub const PIPE_NAME: &str = r"\\.\pipe\slotlock";
@@ -205,9 +205,13 @@ impl PipeServerConn {
             if byte[0] == b'\n' {
                 break;
             }
-            if buf.len() < MAX_NATIVE_MSG_BYTES {
-                buf.push(byte[0]);
+            if buf.len() >= MAX_NATIVE_MSG_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "pipe request exceeds maximum size",
+                ));
             }
+            buf.push(byte[0]);
         }
         let line = String::from_utf8_lossy(&buf).trim().to_string();
         if line.is_empty() {
@@ -263,7 +267,10 @@ pub fn spawn_pipe_server(cmd_tx: Sender<PipeCommand>) {
                     CreateNamedPipeW(
                         PCWSTR(wide_name.as_ptr()),
                         PIPE_ACCESS_DUPLEX,
-                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                        PIPE_TYPE_BYTE
+                            | PIPE_READMODE_BYTE
+                            | PIPE_WAIT
+                            | PIPE_REJECT_REMOTE_CLIENTS,
                         PIPE_UNLIMITED_INSTANCES,
                         64 * 1024,
                         64 * 1024,
@@ -388,9 +395,13 @@ impl PipeClient {
             if byte[0] == b'\n' {
                 break;
             }
-            if buf.len() < MAX_NATIVE_MSG_BYTES {
-                buf.push(byte[0]);
+            if buf.len() >= MAX_NATIVE_MSG_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "pipe request exceeds maximum size",
+                ));
             }
+            buf.push(byte[0]);
         }
         Ok(String::from_utf8_lossy(&buf).trim().to_string())
     }
@@ -551,7 +562,7 @@ mod tests {
             CreateNamedPipeW(
                 PCWSTR(wide_name.as_ptr()),
                 PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 4096,
                 4096,
@@ -579,5 +590,13 @@ mod tests {
             .expect("exchange");
         assert_eq!(reply, r#"{"type":"ack","ok":true}"#);
         server.join().expect("server join");
+    }
+
+    #[test]
+    fn read_native_frame_rejects_oversized_payload() {
+        let oversized = (MAX_NATIVE_MSG_BYTES as u32) + 1;
+        let mut cursor = Cursor::new(oversized.to_le_bytes().to_vec());
+        let err = read_native_frame(&mut cursor).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

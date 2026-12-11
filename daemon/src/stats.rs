@@ -182,7 +182,9 @@ pub fn clear_active_checkpoint(data_dir: &Path) {
 
 /// If a previous run crashed/rebooted while a Flow was active, recover its recorded elapsed seconds
 /// into the permanent ledger so no focused minutes are lost.
-pub fn recover_orphaned_checkpoint(data_dir: &Path) {
+/// When `resumed_flow_id` matches the checkpoint's `flow_id`, the session is still live and will
+/// finalize itself later, so the checkpoint is preserved untouched.
+pub fn recover_orphaned_checkpoint(data_dir: &Path, resumed_flow_id: Option<&str>) {
     let path = checkpoint_path(data_dir);
     let Ok(raw) = fs::read_to_string(&path) else {
         return;
@@ -191,6 +193,9 @@ pub fn recover_orphaned_checkpoint(data_dir: &Path) {
         let _ = fs::remove_file(&path);
         return;
     };
+    if resumed_flow_id == Some(cp.flow_id.as_str()) {
+        return;
+    }
     if cp.elapsed_secs >= 10 {
         let existing = load_ledger(data_dir);
         if !existing.iter().any(|r| r.id == cp.flow_id) {
@@ -337,8 +342,8 @@ pub fn load_ledger(data_dir: &Path) -> Vec<LedgerRecord> {
     let Ok(raw) = fs::read_to_string(path) else {
         return Vec::new();
     };
-    let mut records = Vec::new();
-    let mut seen_ids = HashSet::new();
+    let mut records: Vec<LedgerRecord> = Vec::new();
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -349,7 +354,18 @@ pub fn load_ledger(data_dir: &Path) -> Vec<LedgerRecord> {
                 rec.local_date = format_local_date(rec.started_at);
                 rec.local_hour = local_hour(rec.started_at);
             }
-            if rec.id.is_empty() || seen_ids.insert(rec.id.clone()) {
+            if rec.id.is_empty() {
+                records.push(rec);
+            } else if let Some(&idx) = index_by_id.get(&rec.id) {
+                let existing = &records[idx];
+                let should_replace = (rec.completed && !existing.completed)
+                    || (rec.completed == existing.completed
+                        && rec.duration_secs > existing.duration_secs);
+                if should_replace {
+                    records[idx] = rec;
+                }
+            } else {
+                index_by_id.insert(rec.id.clone(), records.len());
                 records.push(rec);
             }
         }
@@ -1004,6 +1020,60 @@ mod tests {
         let remaining = load_ledger(&dir);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, "recent_1");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_checkpoint_skips_active_resumed_flow_and_prefers_complete_duplicate() {
+        let now = 1_800_000_000u64;
+        let dir = std::env::temp_dir().join(format!("slotlock_cp_test_{}", now));
+        let _ = fs::remove_dir_all(&dir);
+
+        let cp = ActiveFlowCheckpoint {
+            flow_id: "flow_live_1".to_string(),
+            profile_id: "focus".to_string(),
+            started_at: now - 120,
+            planned_secs: 1500,
+            elapsed_secs: 120,
+            local_date: format_local_date(now - 120),
+            local_hour: local_hour(now - 120),
+        };
+        save_active_checkpoint(&dir, &cp);
+
+        // Resumed active session should preserve checkpoint and avoid premature ledger write.
+        recover_orphaned_checkpoint(&dir, Some("flow_live_1"));
+        assert!(checkpoint_path(&dir).exists());
+        assert!(load_ledger(&dir).is_empty());
+
+        // Non-matching (stale/expired) session recovers checkpoint into ledger and removes file.
+        recover_orphaned_checkpoint(&dir, None);
+        assert!(!checkpoint_path(&dir).exists());
+        assert_eq!(load_ledger(&dir).len(), 1);
+
+        // Appending final completed record with same id replaces partial record on load.
+        append_ledger_record(
+            &dir,
+            &LedgerRecord {
+                schema_version: 1,
+                id: "flow_live_1".to_string(),
+                kind: LedgerKind::Flow,
+                started_at: now - 120,
+                ended_at: now + 1380,
+                duration_secs: 1500,
+                planned_secs: 1500,
+                completed: true,
+                profile_id: "focus".to_string(),
+                local_date: format_local_date(now - 120),
+                local_hour: local_hour(now - 120),
+                app: String::new(),
+                reason: String::new(),
+            },
+        );
+        let loaded = load_ledger(&dir);
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].completed);
+        assert_eq!(loaded[0].duration_secs, 1500);
 
         let _ = fs::remove_dir_all(&dir);
     }

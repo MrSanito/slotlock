@@ -69,6 +69,21 @@ export function ProfilesView({ config, onSaveConfig, onJumpToAppsPicker }: Props
     updateProfile((p) => ({ ...p, slots: [...p.slots, slot] }));
   };
 
+  const addAppToSlot = (sIdx: number, rawVal: string) => {
+    const val = rawVal.trim();
+    if (!val) return;
+    const lower = val.toLowerCase();
+    updateProfile((p) => ({
+      ...p,
+      slots: p.slots.map((s, idx) =>
+        idx === sIdx && !s.apps.some((a) => a.trim().toLowerCase() === lower)
+          ? { ...s, apps: [...s.apps, val] }
+          : s
+      ),
+    }));
+    setNewAppInputs((prev) => ({ ...prev, [sIdx]: "" }));
+  };
+
   const handleSave = async () => {
     setSaving(true);
     try {
@@ -281,33 +296,14 @@ export function ProfilesView({ config, onSaveConfig, onJumpToAppsPicker }: Props
                     onClear={() => setNewAppInputs((prev) => ({ ...prev, [sIdx]: "" }))}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") {
-                        const val = (newAppInputs[sIdx] ?? "").trim();
-                        if (val) {
-                          updateProfile((p) => ({
-                            ...p,
-                            slots: p.slots.map((s, idx) =>
-                              idx === sIdx ? { ...s, apps: [...s.apps, val] } : s
-                            ),
-                          }));
-                          setNewAppInputs((prev) => ({ ...prev, [sIdx]: "" }));
-                        }
+                        addAppToSlot(sIdx, newAppInputs[sIdx] ?? "");
                       }
                     }}
                     containerClassName="relative flex-1 min-w-[180px]"
                     className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-mono text-xs text-zinc-100 focus:border-emerald-500 focus:outline-none"
                   />
                   <button
-                    onClick={() => {
-                      const val = (newAppInputs[sIdx] ?? "").trim();
-                      if (!val) return;
-                      updateProfile((p) => ({
-                        ...p,
-                        slots: p.slots.map((s, idx) =>
-                          idx === sIdx ? { ...s, apps: [...s.apps, val] } : s
-                        ),
-                      }));
-                      setNewAppInputs((prev) => ({ ...prev, [sIdx]: "" }));
-                    }}
+                    onClick={() => addAppToSlot(sIdx, newAppInputs[sIdx] ?? "")}
                     className="rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-700 cursor-pointer"
                   >
                     Add Exe

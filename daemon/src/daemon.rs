@@ -56,6 +56,7 @@ enum TaskKind {
     StaggeredSweep {
         hwnd: isize,
         app_name: String,
+        exe_path: Option<String>,
         reason: Reason,
     },
     EvaluateSchedules,
@@ -1534,11 +1535,17 @@ impl DaemonRuntime {
                     TaskKind::StaggeredSweep {
                         hwnd: action.hwnd,
                         app_name: action.app_name,
+                        exe_path: action.exe_path,
                         reason: action.reason,
                     },
                 );
             } else {
-                self.enforce_denial(action.hwnd, &action.app_name, &action.reason);
+                self.enforce_denial(
+                    action.hwnd,
+                    &action.app_name,
+                    action.exe_path.as_deref(),
+                    &action.reason,
+                );
             }
         }
     }
@@ -1610,7 +1617,7 @@ impl DaemonRuntime {
             if allowed {
                 self.record_allowed_window_app(&exe_name, Some(&exe_path));
             } else if !self.is_hwnd_suppressed(hwnd_raw) {
-                self.enforce_denial(hwnd_raw, &exe_name, &Reason::NotInProfile);
+                self.enforce_denial(hwnd_raw, &exe_name, Some(&exe_path), &Reason::NotInProfile);
             }
             return;
         }
@@ -1660,7 +1667,7 @@ impl DaemonRuntime {
                     return;
                 }
 
-                self.enforce_denial(hwnd_raw, &exe_name, &reason);
+                self.enforce_denial(hwnd_raw, &exe_name, Some(&exe_path), &reason);
             }
         }
     }
@@ -1671,9 +1678,15 @@ impl DaemonRuntime {
             || self.ignored_close_hwnds.contains(&hwnd_raw)
     }
 
-    fn enforce_denial(&mut self, hwnd_raw: isize, app_name: &str, reason: &Reason) {
+    fn enforce_denial(
+        &mut self,
+        hwnd_raw: isize,
+        app_name: &str,
+        exe_path: Option<&str>,
+        reason: &Reason,
+    ) {
         if !self.session.is_enforcing()
-            || is_protected_from_kill(&self.config, &self.session_temp_free_apps, app_name)
+            || is_protected_from_kill(&self.config, &self.session_temp_free_apps, app_name, exe_path)
         {
             return;
         }
@@ -1724,7 +1737,7 @@ impl DaemonRuntime {
         // terminate all processes of that exe immediately so background helpers/tray don't keep eating RAM.
         if self.config.enforcement.hard_kill
             && !matches!(reason, Reason::WindowLimit { .. })
-            && !is_protected_from_kill(&self.config, &self.session_temp_free_apps, app_name)
+            && !is_protected_from_kill(&self.config, &self.session_temp_free_apps, app_name, exe_path)
         {
             let killed = win::kill_processes_by_exe(app_name);
             if killed > 0 {
@@ -1792,10 +1805,11 @@ impl DaemonRuntime {
                 TaskKind::StaggeredSweep {
                     hwnd,
                     app_name,
+                    exe_path,
                     reason,
                 } => {
                     if self.session.is_enforcing() && win::is_window_alive(hwnd) {
-                        self.enforce_denial(hwnd, &app_name, &reason);
+                        self.enforce_denial(hwnd, &app_name, exe_path.as_deref(), &reason);
                     }
                 }
                 TaskKind::CheckGrace {
@@ -1925,9 +1939,14 @@ fn is_always_allowed(config: &Config, app_name: &str) -> bool {
         .any(|a| normalize_exe_name(a) == norm)
 }
 
-fn is_protected_from_kill(config: &Config, session_free: &[String], app_name: &str) -> bool {
+fn is_protected_from_kill(
+    config: &Config,
+    session_free: &[String],
+    app_name: &str,
+    exe_path: Option<&str>,
+) -> bool {
     let norm = normalize_exe_name(app_name);
-    is_protected_system_or_devtool(app_name, None)
+    is_protected_system_or_devtool(app_name, exe_path)
         || is_always_allowed(config, app_name)
         || config.free_apps.iter().any(|a| normalize_exe_name(a) == norm)
         || session_free.iter().any(|a| normalize_exe_name(a) == norm)
@@ -1939,7 +1958,7 @@ fn terminate_if_single_window_pid(hwnd_raw: isize) -> bool {
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
     }
-    if target_pid == 0 {
+    if target_pid == 0 || target_pid == std::process::id() {
         return false;
     }
 

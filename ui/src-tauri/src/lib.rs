@@ -32,8 +32,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Registry::{
@@ -832,6 +832,157 @@ fn send_daemon_action(action: Value) -> Result<Value, String> {
     call_pipe(action)
 }
 
+fn parse_hhmm_minutes(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let (hh, mm) = trimmed.split_once(':')?;
+    if hh.len() != 2 || mm.len() != 2 {
+        return None;
+    }
+    let h: u32 = hh.parse().ok()?;
+    let m: u32 = mm.parse().ok()?;
+    if h >= 24 || m >= 60 {
+        return None;
+    }
+    Some(h * 60 + m)
+}
+
+fn validate_offline_config(cfg: &Value) -> Result<(), String> {
+    let version = cfg.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
+    if version != 1 {
+        return Err(format!("unsupported config version {} (expected 1)", version));
+    }
+    let session = cfg
+        .get("session")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "missing session config".to_string())?;
+    if session.get("cooldown_minutes").and_then(|v| v.as_u64()).unwrap_or(0) > 60 {
+        return Err("cooldown_minutes exceeds maximum 60".to_string());
+    }
+    if session.get("daily_goal_minutes").and_then(|v| v.as_u64()).unwrap_or(120) > 720 {
+        return Err("daily_goal_minutes exceeds maximum 720".to_string());
+    }
+    if cfg
+        .get("enforcement")
+        .and_then(|e| e.get("grace_ms"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(3000)
+        > 60_000
+    {
+        return Err("grace_ms exceeds maximum 60000 ms".to_string());
+    }
+
+    let profiles = cfg
+        .get("profiles")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "at least one profile must be configured".to_string())?;
+    if profiles.is_empty() {
+        return Err("at least one profile must be configured".to_string());
+    }
+
+    let active_profile = session
+        .get("active_profile")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let mut profile_ids = HashSet::new();
+    let mut raw_profile_ids = HashSet::new();
+
+    for p in profiles {
+        let pid = p.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let pname = p.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if pid.is_empty() {
+            return Err("profile id cannot be empty".to_string());
+        }
+        if pname.is_empty() {
+            return Err(format!("profile '{}' name cannot be empty", pid));
+        }
+        if !profile_ids.insert(pid.to_ascii_lowercase()) {
+            return Err(format!("duplicate profile id '{}'", pid));
+        }
+        raw_profile_ids.insert(pid.to_string());
+
+        let slots = p
+            .get("slots")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| format!("profile '{}' missing slots", pid))?;
+        let mut seen_apps = HashSet::new();
+        for s in slots {
+            let sname = s.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if sname.is_empty() {
+                return Err(format!("slot name cannot be empty in profile '{}'", pid));
+            }
+            if s.get("max_windows").and_then(|v| v.as_u64()).unwrap_or(0) < 1 {
+                return Err(format!("slot '{}' must have max_windows >= 1", sname));
+            }
+            let apps = s
+                .get("apps")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| format!("slot '{}' missing apps", sname))?;
+            if apps.is_empty() {
+                return Err(format!("slot '{}' must list at least one app", sname));
+            }
+            for app in apps {
+                let norm = app
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if norm.is_empty() {
+                    return Err(format!("empty app name in slot '{}'", sname));
+                }
+                if !seen_apps.insert(norm) {
+                    return Err(format!(
+                        "app '{}' appears in multiple slots of profile '{}'",
+                        app.as_str().unwrap_or(""),
+                        pid
+                    ));
+                }
+            }
+        }
+    }
+
+    if !raw_profile_ids.contains(active_profile) {
+        return Err(format!(
+            "active_profile '{}' does not match any configured profile",
+            active_profile
+        ));
+    }
+
+    if let Some(schedules) = session.get("schedules").and_then(|v| v.as_array()) {
+        let mut sched_ids = HashSet::new();
+        for sched in schedules {
+            let sid = sched.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if sid.is_empty() || !sched_ids.insert(sid.to_ascii_lowercase()) {
+                return Err("schedule id must be non-empty and unique".to_string());
+            }
+            let days = sched
+                .get("days")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| format!("schedule '{}' must select at least one day", sid))?;
+            if days.is_empty() || days.iter().any(|d| d.as_u64().unwrap_or(99) > 6) {
+                return Err(format!("schedule '{}' has invalid weekday selection", sid));
+            }
+            let start_s = sched.get("start_time").and_then(|v| v.as_str()).unwrap_or("");
+            let end_s = sched.get("end_time").and_then(|v| v.as_str()).unwrap_or("");
+            let (Some(sm), Some(em)) = (parse_hhmm_minutes(start_s), parse_hhmm_minutes(end_s)) else {
+                return Err(format!("schedule '{}' has invalid HH:MM times", sid));
+            };
+            if sm >= em {
+                return Err(format!("schedule '{}' start_time must be before end_time", sid));
+            }
+            let spid = sched.get("profile_id").and_then(|v| v.as_str()).unwrap_or("");
+            if !raw_profile_ids.contains(spid) {
+                return Err(format!("schedule '{}' references unknown profile '{}'", sid, spid));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[tauri::command]
 fn set_config(config: Value) -> Result<Value, String> {
     if let Ok(resp) = call_pipe(json!({ "type": "set_config", "config": config })) {
@@ -845,11 +996,17 @@ fn set_config(config: Value) -> Result<Value, String> {
         return Ok(resp);
     }
 
+    validate_offline_config(&config)?;
     let dir = data_dir()?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("config.json");
+    let tmp = dir.join("config.json.tmp");
     let pretty = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-    fs::write(&path, format!("{}\n", pretty)).map_err(|e| e.to_string())?;
+    fs::write(&tmp, format!("{}\n", pretty)).map_err(|e| e.to_string())?;
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
     Ok(json!({
         "type": "result",
         "ok": true,
@@ -1980,6 +2137,9 @@ fn try_extract_uwp_logo_data_url(exe_path: &str) -> Option<String> {
     ];
 
     for rel in rel_candidates {
+        if rel.contains("..") {
+            continue;
+        }
         let stem = rel.strip_suffix(".png").unwrap_or(&rel);
         for suffix in SUFFIXES {
             let candidate = root.join(format!("{}{}", stem, suffix).replace('/', "\\"));
@@ -2388,7 +2548,10 @@ fn spawn_ui_instance_server(app: tauri::AppHandle) {
                     CreateNamedPipeW(
                         PCWSTR(wide_name.as_ptr()),
                         PIPE_ACCESS_DUPLEX,
-                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                        PIPE_TYPE_BYTE
+                            | PIPE_READMODE_BYTE
+                            | PIPE_WAIT
+                            | PIPE_REJECT_REMOTE_CLIENTS,
                         PIPE_UNLIMITED_INSTANCES,
                         4096,
                         4096,
@@ -2703,6 +2866,20 @@ mod tests {
         let parsed = try_parse_lnk_fast(&split_lnk);
         let _ = fs::remove_file(&split_lnk);
         assert_eq!(parsed.as_deref(), Some(target_str.as_str()));
+    }
+
+    #[test]
+    fn offline_config_validation_rejects_invalid_and_accepts_default() {
+        let valid = default_config_json();
+        assert!(validate_offline_config(&valid).is_ok());
+
+        let mut bad_cooldown = valid.clone();
+        bad_cooldown["session"]["cooldown_minutes"] = json!(90);
+        assert!(validate_offline_config(&bad_cooldown).is_err());
+
+        let mut dup_app = valid.clone();
+        dup_app["profiles"][0]["slots"][0]["apps"] = json!(["Code.exe", "code.exe"]);
+        assert!(validate_offline_config(&dup_app).is_err());
     }
 
     #[test]
