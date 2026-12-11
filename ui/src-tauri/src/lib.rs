@@ -60,8 +60,12 @@ static INSTALLED_SCAN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static FLOW_TIMER_CREATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static INSTALLED_APPS_CACHE: OnceLock<Mutex<Option<Vec<UiInstalledApp>>>> = OnceLock::new();
 
+const INSTALLED_APPS_CACHE_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct InstalledAppsDiskCache {
+    #[serde(default)]
+    cache_version: u32,
     cached_at_secs: u64,
     apps: Vec<UiInstalledApp>,
 }
@@ -966,8 +970,12 @@ fn expand_env_vars_simple(input: &str) -> String {
         "APPDATA",
         "ProgramFiles",
         "ProgramFiles(x86)",
+        "ProgramW6432",
+        "CommonProgramFiles",
+        "CommonProgramFiles(x86)",
         "ProgramData",
         "SystemRoot",
+        "windir",
         "USERPROFILE",
     ] {
         let token = format!("%{}%", var);
@@ -1200,6 +1208,34 @@ fn skip_or_read_lnk_string(data: &[u8], off: &mut usize, is_unicode: bool, captu
     }
 }
 
+fn combine_lnk_path(base: Option<String>, suffix: Option<String>) -> Option<String> {
+    match (base, suffix) {
+        (Some(b), Some(s)) if !b.is_empty() && !s.is_empty() => Some(format!(
+            "{}\\{}",
+            b.trim_end_matches(['\\', '/']),
+            s.trim_start_matches(['\\', '/'])
+        )),
+        (Some(b), _) if !b.is_empty() => Some(b),
+        (_, Some(s)) if !s.is_empty() => Some(s),
+        _ => None,
+    }
+}
+
+fn read_lnk_linkinfo_str(info_slice: &[u8], offset_pos: usize, unicode: bool) -> Option<String> {
+    if info_slice.len() < offset_pos + 4 {
+        return None;
+    }
+    let rel_off = u32::from_le_bytes(info_slice[offset_pos..offset_pos + 4].try_into().ok()?) as usize;
+    if rel_off == 0 || rel_off >= info_slice.len() {
+        return None;
+    }
+    if unicode {
+        read_lnk_wstr(&info_slice[rel_off..])
+    } else {
+        read_lnk_cstr(&info_slice[rel_off..])
+    }
+}
+
 fn try_parse_lnk_fast(path: &Path) -> Option<String> {
     let data = fs::read(path).ok()?;
     if data.len() < 76 {
@@ -1246,16 +1282,14 @@ fn try_parse_lnk_fast(path: &Path) -> Option<String> {
     let info_slice = &data[off..off + info_size];
     let mut raw_target: Option<String> = None;
     if info_hdr_size >= 36 && info_slice.len() >= 36 {
-        let uni_off = u32::from_le_bytes(info_slice[28..32].try_into().ok()?) as usize;
-        if uni_off > 0 && uni_off < info_slice.len() {
-            raw_target = read_lnk_wstr(&info_slice[uni_off..]);
-        }
+        let uni_base = read_lnk_linkinfo_str(info_slice, 28, true);
+        let uni_suffix = read_lnk_linkinfo_str(info_slice, 32, true);
+        raw_target = combine_lnk_path(uni_base, uni_suffix);
     }
     if raw_target.is_none() {
-        let ansi_off = u32::from_le_bytes(info_slice[16..20].try_into().ok()?) as usize;
-        if ansi_off > 0 && ansi_off < info_slice.len() {
-            raw_target = read_lnk_cstr(&info_slice[ansi_off..]);
-        }
+        let ansi_base = read_lnk_linkinfo_str(info_slice, 16, false);
+        let ansi_suffix = read_lnk_linkinfo_str(info_slice, 24, false);
+        raw_target = combine_lnk_path(ansi_base, ansi_suffix);
     }
     let raw_target = raw_target?;
     let expanded = expand_env_vars_simple(&raw_target);
@@ -1277,7 +1311,7 @@ fn try_parse_lnk_fast(path: &Path) -> Option<String> {
         expanded
     };
 
-    if Path::new(&final_target).exists() {
+    if Path::new(&final_target).is_file() {
         Some(final_target)
     } else {
         None
@@ -1297,9 +1331,12 @@ fn scan_shortcut_apps(map: &mut HashMap<String, (String, String)>) {
     for d in start_menu_dirs {
         collect_lnk_files_recursive(&d, 0, &mut lnks);
     }
-    // Check Desktop top-level only (avoid slow deep Desktop / OneDrive subfolder recursion).
+    // Check User & Public Desktop top-level only (avoid slow deep Desktop / OneDrive recursion).
     if let Some(desk) = directories::UserDirs::new().and_then(|u| u.desktop_dir().map(Path::to_path_buf)) {
         collect_lnk_files_shallow(&desk, &mut lnks);
+    }
+    if let Some(pub_dir) = std::env::var_os("PUBLIC") {
+        collect_lnk_files_shallow(&PathBuf::from(pub_dir).join("Desktop"), &mut lnks);
     }
     if lnks.is_empty() {
         return;
@@ -1332,13 +1369,22 @@ fn scan_shortcut_apps(map: &mut HashMap<String, (String, String)>) {
                                 continue;
                             }
                             path_buf.fill(0);
+                            let mut raw_len = 0usize;
                             if link
                                 .GetPath(&mut path_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
-                                .is_err()
+                                .is_ok()
                             {
-                                continue;
+                                raw_len = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
                             }
-                            let raw_len = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                            if raw_len == 0 {
+                                path_buf.fill(0);
+                                if link
+                                    .GetPath(&mut path_buf, std::ptr::null_mut(), 0)
+                                    .is_ok()
+                                {
+                                    raw_len = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                                }
+                            }
                             if raw_len == 0 {
                                 continue;
                             }
@@ -1663,6 +1709,7 @@ fn save_installed_apps_disk_cache(apps: &[UiInstalledApp]) {
         })
         .collect();
     let payload = InstalledAppsDiskCache {
+        cache_version: INSTALLED_APPS_CACHE_VERSION,
         cached_at_secs: unix_now(),
         apps: metadata_only,
     };
@@ -1733,7 +1780,7 @@ fn list_installed_apps(force_refresh: Option<bool>) -> Vec<UiInstalledApp> {
         }
         if let Some(disk) = load_installed_apps_disk_cache() {
             let age = unix_now().saturating_sub(disk.cached_at_secs);
-            if !disk.apps.is_empty() && age < 86_400 {
+            if disk.cache_version == INSTALLED_APPS_CACHE_VERSION && !disk.apps.is_empty() && age < 86_400 {
                 let mut items = disk.apps;
                 attach_cached_icons(&mut items);
                 if let Ok(mut guard) = cache.lock() {
@@ -2616,6 +2663,45 @@ mod tests {
         fs::write(&good_path, &lnk).unwrap();
         let parsed = try_parse_lnk_fast(&good_path);
         let _ = fs::remove_file(&good_path);
+        assert_eq!(parsed.as_deref(), Some(target_str.as_str()));
+    }
+
+    #[test]
+    fn fast_lnk_parser_combines_local_base_path_and_common_suffix() {
+        let target_exe = std::env::current_exe().unwrap();
+        let target_str = target_exe.display().to_string();
+        let split_at = target_str
+            .find('\\')
+            .map(|i| i + 1)
+            .unwrap_or(target_str.len());
+        let (base_part, suffix_part) = target_str.split_at(split_at);
+        let mut base_bytes = base_part.as_bytes().to_vec();
+        base_bytes.push(0);
+        let mut suffix_bytes = suffix_part.as_bytes().to_vec();
+        suffix_bytes.push(0);
+
+        let link_info_hdr_size: u32 = 28;
+        let local_base_off: u32 = link_info_hdr_size;
+        let common_suffix_off: u32 = local_base_off + base_bytes.len() as u32;
+        let link_info_size: u32 = common_suffix_off + suffix_bytes.len() as u32;
+
+        let mut lnk = vec![0u8; 76];
+        lnk[0..4].copy_from_slice(&76u32.to_le_bytes());
+        lnk[20..24].copy_from_slice(&0x02u32.to_le_bytes()); // HasLinkInfo
+        lnk.extend_from_slice(&link_info_size.to_le_bytes());
+        lnk.extend_from_slice(&link_info_hdr_size.to_le_bytes());
+        lnk.extend_from_slice(&0x01u32.to_le_bytes()); // VolumeIDAndLocalBasePath
+        lnk.extend_from_slice(&0u32.to_le_bytes()); // VolumeIDOffset
+        lnk.extend_from_slice(&local_base_off.to_le_bytes());
+        lnk.extend_from_slice(&0u32.to_le_bytes()); // CommonNetworkRelativeLinkOffset
+        lnk.extend_from_slice(&common_suffix_off.to_le_bytes());
+        lnk.extend_from_slice(&base_bytes);
+        lnk.extend_from_slice(&suffix_bytes);
+
+        let split_lnk = std::env::temp_dir().join("slotlock_test_split.lnk");
+        fs::write(&split_lnk, &lnk).unwrap();
+        let parsed = try_parse_lnk_fast(&split_lnk);
+        let _ = fs::remove_file(&split_lnk);
         assert_eq!(parsed.as_deref(), Some(target_str.as_str()));
     }
 
